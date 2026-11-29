@@ -25,7 +25,7 @@
             android:layout_marginTop="6dp"
             android:background="#151F33"
             android:padding="12dp"
-            android:text="Open SignBoard Player on the target TV/Phone, then tap Scan."
+            android:text="Scans Smart TVs (No APK needed) + SignBoard Displays (Wi-Fi / AirLink / BT)"
             android:textColor="#4ADE80"
             android:textSize="13sp" />
 
@@ -35,14 +35,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:backgroundTint="#38BDF8"
-            android:text="1. Scan All Displays (Wi-Fi + Offline BT + BLE)"
+            android:text="1. Scan All Smart TVs &amp; Displays"
             android:textColor="#082F49" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Discovered SignBoard Displays (Tap to Connect):"
+            android:text="Discovered Smart TVs &amp; SignBoard Displays (Tap to Connect):"
             android:textColor="#94A3B8"
             android:textSize="12sp" />
 
@@ -57,7 +57,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Or Connect Directly by Wi-Fi IP (shown under Display QR):"
+            android:text="Or Connect Directly by SignBoard Wi-Fi IP:"
             android:textColor="#94A3B8"
             android:textSize="12sp" />
 
@@ -98,7 +98,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="2. Push Photo or Video to Connected Display"
+            android:text="2. Push Photo, Video, or Auto-Slideshow to TV"
             android:textColor="#F8FAFC"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -109,7 +109,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:backgroundTint="#FACC15"
-            android:text="Send Photo to Connected Display"
+            android:text="Send Photo to Connected TV / Display"
             android:textColor="#111827" />
 
         <Button
@@ -118,8 +118,17 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:backgroundTint="#FACC15"
-            android:text="Send Video (MP4) to Connected Display"
+            android:text="Send Video (MP4) to Connected TV / Display"
             android:textColor="#111827" />
+
+        <Button
+            android:id="@+id/btnLoopDlna"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#8B5CF6"
+            android:text="Start Auto-Loop Slideshow on Smart TV (No APK)"
+            android:textColor="#FFFFFF" />
 
         <View
             android:layout_width="match_parent"
@@ -130,7 +139,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="3. Instant Sales Board Ticker / Flash Alert"
+            android:text="3. Instant Sales Board Banner / Ticker / Alert"
             android:textColor="#F8FAFC"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -152,7 +161,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:backgroundTint="#22C55E"
-            android:text="Set Scrolling Sales Ticker"
+            android:text="Display Sales Board / Live Ticker"
             android:textColor="#052E16" />
 
         <Button
@@ -161,7 +170,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:backgroundTint="#EF4444"
-            android:text="Broadcast 15-Sec Flash Alert"
+            android:text="Broadcast Instant Flash Offer"
             android:textColor="#FFFFFF" />
 
         <Button
@@ -179,7 +188,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:backgroundTint="#334155"
-            android:text="Clear All Slides on Display"
+            android:text="Clear All Slides"
             android:textColor="#F8FAFC" />
 
     </LinearLayout>
