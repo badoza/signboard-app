@@ -106,6 +106,16 @@
             android:text="Tap or press OK to hide • Double-tap or press UP for Offline Hotspot"
             android:textColor="#94A3B8"
             android:textSize="12sp" />
+
+        <Button
+        android:id="@+id/openControllerBtn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:backgroundTint="#38BDF8"
+        android:paddingHorizontal="18dp"
+        android:text="Use This Phone as Offline Remote Controller"
+        android:textColor="#082F49" />
     </LinearLayout>
 
     <TextView
