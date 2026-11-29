@@ -55,15 +55,8 @@ class LocalSignageServer(
                     jsonOk(gson.toJson(payload))
                 }
 
-                session.method == Method.GET && uri.startsWith("/media/") -> {
-                    val filename = uri.removePrefix("/media/")
-                    val file = store.getMediaFile(filename)
-                    if (!file.exists()) {
-                        newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not found")
-                    } else {
-                        val mime = guessMime(file.name)
-                        newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), file.length())
-                    }
+                (session.method == Method.GET || session.method == Method.HEAD) && uri.startsWith("/media/") -> {
+                    serveMediaFile(session, uri.removePrefix("/media/"))
                 }
 
                 session.method == Method.POST && uri == "/api/upload" -> handleBinaryUpload(session)
@@ -86,6 +79,47 @@ class LocalSignageServer(
                     """{"error":${gson.toJson(e.message ?: "Server error")}}"""
                 )
             )
+        }
+    }
+
+    private fun serveMediaFile(session: IHTTPSession, filename: String): Response {
+        val file = store.getMediaFile(filename)
+        if (!file.exists()) {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not found")
+        }
+
+        val mime = guessMime(file.name)
+        val fileLen = file.length()
+        val transferMode = if (mime.startsWith("image/")) "Interactive" else "Streaming"
+
+        if (session.method == Method.HEAD) {
+            return newFixedLengthResponse(Response.Status.OK, mime, "").apply {
+                addHeader("Content-Length", fileLen.toString())
+                addHeader("Accept-Ranges", "bytes")
+                addHeader("transferMode.dlna.org", transferMode)
+            }
+        }
+
+        val rangeHeader = session.headers["range"]
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+            val rangeSpec = rangeHeader.removePrefix("bytes=").substringBefore(",")
+            val start = rangeSpec.substringBefore("-").toLongOrNull() ?: 0L
+            val end = rangeSpec.substringAfter("-", "").toLongOrNull()?.coerceAtMost(fileLen - 1) ?: (fileLen - 1)
+            if (start in 0..end && end < fileLen) {
+                val len = end - start + 1
+                val fis = FileInputStream(file)
+                fis.skip(start)
+                return newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, len).apply {
+                    addHeader("Accept-Ranges", "bytes")
+                    addHeader("Content-Range", "bytes $start-$end/$fileLen")
+                    addHeader("transferMode.dlna.org", transferMode)
+                }
+            }
+        }
+
+        return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), fileLen).apply {
+            addHeader("Accept-Ranges", "bytes")
+            addHeader("transferMode.dlna.org", transferMode)
         }
     }
 
@@ -242,8 +276,8 @@ class LocalSignageServer(
 
     private fun withCors(res: Response): Response {
         res.addHeader("Access-Control-Allow-Origin", "*")
-        res.addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        res.addHeader("Access-Control-Allow-Headers", "Content-Type, X-Filename, X-Type, X-Duration, X-Label")
+        res.addHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+        res.addHeader("Access-Control-Allow-Headers", "Content-Type, Range, X-Filename, X-Type, X-Duration, X-Label")
         return res
     }
 }
