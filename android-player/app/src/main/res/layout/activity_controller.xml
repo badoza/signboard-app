@@ -13,9 +13,9 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="SIGNBOARD AIRLINK CONTROLLER"
+            android:text="SIGNBOARD UNIVERSAL CONTROLLER"
             android:textColor="#38BDF8"
-            android:textSize="20sp"
+            android:textSize="19sp"
             android:textStyle="bold" />
 
         <TextView
@@ -25,7 +25,7 @@
             android:layout_marginTop="6dp"
             android:background="#151F33"
             android:padding="12dp"
-            android:text="Zero-Router Mode: Tap Scan to find nearby TVs"
+            android:text="Open SignBoard Player on the target TV/Phone, then tap Scan."
             android:textColor="#4ADE80"
             android:textSize="13sp" />
 
@@ -35,14 +35,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:backgroundTint="#38BDF8"
-            android:text="1. Scan Nearby Displays (Bluetooth + Wi-Fi Direct)"
+            android:text="1. Scan All Displays (Wi-Fi + Offline BT + BLE)"
             android:textColor="#082F49" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="Nearby Displays Found (Tap to Connect):"
+            android:text="Discovered SignBoard Displays (Tap to Connect):"
             android:textColor="#94A3B8"
             android:textSize="12sp" />
 
@@ -53,6 +53,42 @@
             android:layout_marginTop="6dp"
             android:orientation="vertical" />
 
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Or Connect Directly by Wi-Fi IP (shown under Display QR):"
+            android:textColor="#94A3B8"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/inputManualIp"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:background="#151F33"
+                android:hint="192.168.1.15:8080"
+                android:padding="10dp"
+                android:singleLine="true"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#64748B" />
+
+            <Button
+                android:id="@+id/btnConnectIp"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:backgroundTint="#1E293B"
+                android:text="Connect"
+                android:textColor="#F8FAFC" />
+        </LinearLayout>
+
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
@@ -62,7 +98,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="2. Push Photo or Video Directly Offline"
+            android:text="2. Push Photo or Video to Connected Display"
             android:textColor="#F8FAFC"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -129,10 +165,19 @@
             android:textColor="#FFFFFF" />
 
         <Button
+            android:id="@+id/btnWakeHotspot"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#1E293B"
+            android:text="Wake Display Offline Hotspot (via Bluetooth)"
+            android:textColor="#38BDF8" />
+
+        <Button
             android:id="@+id/btnClearSlides"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="10dp"
             android:backgroundTint="#334155"
             android:text="Clear All Slides on Display"
             android:textColor="#F8FAFC" />
