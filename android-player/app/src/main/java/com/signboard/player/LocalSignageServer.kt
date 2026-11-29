@@ -59,6 +59,7 @@ class LocalSignageServer(
                 session.method == Method.POST && uri == "/api/reorder" -> handleReorder(session)
                 session.method == Method.POST && uri == "/api/rotate" -> handleRotate(session)
                 session.method == Method.POST && uri == "/api/cloud" -> handleCloudUrl(session)
+                session.method == Method.POST && uri == "/api/clear" -> handleClearSlides()
                 session.method == Method.DELETE && uri == "/api/slide" -> handleDeleteSlide(session)
 
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json", """{"error":"Not Found"}""")
@@ -169,6 +170,15 @@ class LocalSignageServer(
         val url = json.optString("cloudUrl", "").trim()
         val current = store.load()
         val updated = current.copy(cloudUrl = url)
+        store.save(updated)
+        onStateUpdated(updated)
+        return jsonOk(gson.toJson(mapOf("ok" to true, "state" to updated)))
+    }
+
+    private fun handleClearSlides(): Response {
+        val current = store.load()
+        current.slides.forEach { store.deleteMediaFile(it.filename) }
+        val updated = current.copy(slides = emptyList())
         store.save(updated)
         onStateUpdated(updated)
         return jsonOk(gson.toJson(mapOf("ok" to true, "state" to updated)))
