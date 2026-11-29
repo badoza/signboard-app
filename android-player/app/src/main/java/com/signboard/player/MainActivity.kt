@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -44,6 +46,10 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val NSD_SERVICE_TYPE = "_signboard._tcp."
+    }
+
     private lateinit var store: PlaylistStore
     private lateinit var rootContainer: FrameLayout
     private lateinit var contentContainer: FrameLayout
@@ -61,6 +67,8 @@ class MainActivity : AppCompatActivity() {
     private var bleServer: BleSignageServer? = null
     private var airLinkEngine: NearbySignageEngine? = null
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdRegListener: NsdManager.RegistrationListener? = null
 
     private var hotspotSsid: String = ""
     private var hotspotPass: String = ""
@@ -124,6 +132,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.openControllerBtn).setOnClickListener {
             airLinkEngine?.stopAll()
             airLinkEngine = null
+            unregisterNsd()
             startActivity(Intent(this, ControllerActivity::class.java))
         }
 
@@ -136,9 +145,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Restart AirLink advertising if returning from ControllerActivity
-        if (httpServer != null && airLinkEngine == null) {
-            startAirLink()
+        if (httpServer != null) {
+            if (airLinkEngine == null) startAirLink()
+            if (nsdRegListener == null) registerNsdService()
         }
     }
 
@@ -170,11 +179,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestRuntimePermissions() {
-        val perms = mutableListOf<String>()
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            perms.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
@@ -222,14 +232,44 @@ class MainActivity : AppCompatActivity() {
                 context = this,
                 getConnectionJson = { gson.toJson(buildConnectionMeta()) },
                 onCommandReceived = { cmdJson ->
-                    runOnUiThread { handleBleCommand(cmdJson) }
+                    runOnUiThread { handleWirelessCommand(cmdJson) }
                 }
             )
             bleActive = bleServer?.start() == true
         }
 
+        registerNsdService()
         startAirLink()
         refreshOverlayInfo()
+    }
+
+    private fun registerNsdService() {
+        if (nsdRegListener != null) return
+        try {
+            nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
+            val info = NsdServiceInfo().apply {
+                serviceName = "SignBoard-${Build.MODEL.replace(" ", "").take(14)}"
+                serviceType = NSD_SERVICE_TYPE
+                port = 8080
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+            }
+            nsdRegListener = listener
+            nsdManager?.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterNsd() {
+        try {
+            nsdRegListener?.let { nsdManager?.unregisterService(it) }
+        } catch (_: Exception) {
+        } finally {
+            nsdRegListener = null
+        }
     }
 
     private fun startAirLink() {
@@ -237,17 +277,7 @@ class MainActivity : AppCompatActivity() {
         airLinkEngine = NearbySignageEngine(this, store).apply {
             onStatus = { msg -> runOnUiThread { showStatus(msg) } }
             onCommandReceived = { cmd ->
-                runOnUiThread {
-                    if (cmd.optString("cmd") == "clear_slides") {
-                        currentState.slides.forEach { store.deleteMediaFile(it.filename) }
-                        currentState = currentState.copy(slides = emptyList())
-                        store.save(currentState)
-                        applyStateToUi(currentState, restartSlides = true)
-                        showStatus("Slides cleared via AirLink")
-                    } else {
-                        handleBleCommand(cmd)
-                    }
-                }
+                runOnUiThread { handleWirelessCommand(cmd) }
             }
             onSlideReceived = { slide ->
                 runOnUiThread {
@@ -261,8 +291,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleBleCommand(json: JSONObject) {
+    private fun handleWirelessCommand(json: JSONObject) {
         when (json.optString("cmd")) {
+            "clear_slides" -> {
+                currentState.slides.forEach { store.deleteMediaFile(it.filename) }
+                currentState = currentState.copy(slides = emptyList())
+                store.save(currentState)
+                applyStateToUi(currentState, restartSlides = true)
+                showStatus("Slides cleared")
+            }
             "ticker" -> {
                 val ticker = TickerConfig(
                     enabled = json.optBoolean("enabled", true),
@@ -488,13 +525,12 @@ class MainActivity : AppCompatActivity() {
         val url = meta["url"] ?: "http://192.168.43.1:8080"
 
         val lines = StringBuilder()
-        lines.append("Control Studio URL:\n$url\n")
+        lines.append("Display Name: SignBoard-${Build.MODEL}\n")
+        lines.append("Wi-Fi URL: $url\n")
         if (hotspotSsid.isNotEmpty()) {
             lines.append("\nOffline Wi-Fi Hotspot ACTIVE:\nSSID: $hotspotSsid\nPassword: $hotspotPass\n")
-        } else {
-            lines.append("\nConnect directly via AirLink Controller OR same Wi-Fi / Offline Hotspot\n")
         }
-        lines.append("\nBluetooth LE: ${if (bleActive) "READY (Instant Text Supported)" else "Unavailable on this hardware"}")
+        lines.append("\nBluetooth LE: ${if (bleActive) "READY" else "Unavailable"}")
 
         connectionInfoText.text = lines.toString()
         qrImageView.setImageBitmap(generateQrBitmap(url, 420))
@@ -530,9 +566,7 @@ class MainActivity : AppCompatActivity() {
                         showStatus("Synced from Cloud")
                     }
                 }
-            } catch (_: Exception) {
-                // Keep playing local cached slides when offline
-            }
+            } catch (_: Exception) {}
         }
     }
 
@@ -620,6 +654,7 @@ class MainActivity : AppCompatActivity() {
         httpServer?.stop()
         bleServer?.stop()
         airLinkEngine?.stopAll()
+        unregisterNsd()
         hotspotReservation?.close()
         bgExecutor.shutdownNow()
     }
