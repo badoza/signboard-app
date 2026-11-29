@@ -138,7 +138,7 @@ class NearbySignageEngine(
                 onStatus?.invoke("AirLink Connected: $name (Direct Offline)")
                 onConnected?.invoke(endpointId, name)
             } else {
-                onStatus?.invoke("AirLink connection failed (${result.status.statusCode})")
+                onStatus?.invoke("AirLink connect error (${result.status.statusCode})")
             }
         }
 
@@ -161,23 +161,27 @@ class NearbySignageEngine(
     }
 
     fun startAdvertising(displayName: String = "SignBoard-${Build.MODEL}") {
+        client.stopAdvertising()
         val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
         client.startAdvertising(displayName, SERVICE_ID, connectionLifecycleCallback, options)
             .addOnSuccessListener { onStatus?.invoke("AirLink Ready (Direct BT + Wi-Fi)") }
-            .addOnFailureListener { onStatus?.invoke("AirLink unavailable: ${it.message}") }
+            .addOnFailureListener { onStatus?.invoke("AirLink Adv error: ${it.message}") }
     }
 
     fun startDiscovery() {
+        // Always stop previous scan first to avoid STATUS_ALREADY_DISCOVERING (8002)
+        client.stopDiscovery()
         val options = DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
-            .addOnSuccessListener { onStatus?.invoke("Scanning nearby displays via Bluetooth...") }
-            .addOnFailureListener { onStatus?.invoke("Scan failed: ${it.message}") }
+            .addOnSuccessListener { onStatus?.invoke("AirLink scanning (BT + Wi-Fi Direct)...") }
+            .addOnFailureListener { onStatus?.invoke("AirLink scan note: ${it.message}") }
     }
 
     fun connectToDisplay(endpointId: String, controllerName: String = "Phone-${Build.MODEL}") {
+        client.stopDiscovery()
         client.requestConnection(controllerName, endpointId, connectionLifecycleCallback)
-            .addOnSuccessListener { onStatus?.invoke("Connecting directly...") }
-            .addOnFailureListener { onStatus?.invoke("Connect request failed: ${it.message}") }
+            .addOnSuccessListener { onStatus?.invoke("Connecting directly via AirLink...") }
+            .addOnFailureListener { onStatus?.invoke("AirLink connect failed: ${it.message}") }
     }
 
     fun sendCommand(endpointId: String, json: JSONObject) {
