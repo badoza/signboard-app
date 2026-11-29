@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>SignBoard Zero-APK Display</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, sans-serif; }
+  html, body { width: 100%; height: 100%; background: #000; color: #fff; overflow: hidden; }
+  #stage {
+    position: fixed; top: 50%; left: 50%;
+    width: 100vw; height: 100vh;
+    transform: translate(-50%, -50%);
+    background: #000; display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+  }
+  #stage img, #stage video {
+    width: 100%; height: 100%; object-fit: contain; display: none;
+  }
+  #alertBox {
+    position: absolute; top: 0; left: 0; right: 0;
+    background: rgba(185, 28, 28, 0.94); color: #fff;
+    text-align: center; font-size: 32px; font-weight: 900;
+    padding: 20px; display: none; z-index: 25;
+  }
+  #tickerBox {
+    position: absolute; bottom: 0; left: 0; right: 0;
+    background: rgba(17, 24, 39, 0.92); color: #facc15;
+    font-size: 26px; font-weight: 800; padding: 14px 0;
+    white-space: nowrap; overflow: hidden; display: none; z-index: 20;
+  }
+  #tickerText {
+    display: inline-block; padding-left: 100%;
+    animation: tickerScroll 18s linear infinite;
+  }
+  @keyframes tickerScroll {
+    0% { transform: translateX(0); }
+    100% { transform: translateX(-100%); }
+  }
+  #waiting {
+    position: fixed; inset: 0; z-index: 30;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; background: #0b1120;
+  }
+  #waiting h1 { color: #38bdf8; font-size: 24px; margin-bottom: 10px; }
+  #waiting p { color: #94a3b8; font-size: 14px; max-width: 440px; line-height: 1.5; }
+  #fsBtn {
+    margin-top: 18px; padding: 12px 22px; border: none; border-radius: 10px;
+    background: #38bdf8; color: #082f49; font-weight: 800; font-size: 15px; cursor: pointer;
+  }
+  #syncPill {
+    position: fixed; top: 12px; right: 12px; z-index: 40;
+    background: rgba(15, 23, 42, 0.8); color: #4ade80;
+    font-size: 12px; padding: 6px 12px; border-radius: 999px; display: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="stage" onclick="goFullscreen()">
+  <img id="slideImg" alt="Ad Slide" />
+  <video id="slideVid" playsinline muted autoplay></video>
+  <div id="alertBox"></div>
+  <div id="tickerBox"><span id="tickerText"></span></div>
+</div>
+
+<div id="waiting">
+  <h1>SignBoard Zero-APK Display Ready</h1>
+  <p id="waitMsg">Connected to controller phone. Upload a photo, video, or custom ad in SignBoard Studio to start displaying immediately.</p>
+  <button id="fsBtn" onclick="goFullscreen()">Tap for Fullscreen Mode</button>
+</div>
+
+<div id="syncPill">Synced</div>
+
+<script>
+  const DB_NAME = 'SignBoardZeroApkCache';
+  let db = null;
+  let activeSlides = [];
+  let slideIdx = 0;
+  let slideTimer = null;
+  let alertTimer = null;
+  let currentBlobUrl = null;
+  let lastSlidesSignature = '';
+  let lastAlertId = 0;
+
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = e => {
+        const d = e.target.result;
+        if (!d.objectStoreNames.contains('media')) {
+          d.createObjectStore('media', { keyPath: 'filename' });
+        }
+      };
+      req.onsuccess = e => resolve(e.target.result);
+      req.onerror = e => reject(e);
+    });
+  }
+
+  function getCachedBlob(filename) {
+    return new Promise(resolve => {
+      const tx = db.transaction('media', 'readonly');
+      const req = tx.objectStore('media').get(filename);
+      req.onsuccess = () => resolve(req.result ? req.result.blob : null);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  function putCachedBlob(filename, blob) {
+    return new Promise(resolve => {
+      const tx = db.transaction('media', 'readwrite');
+      tx.objectStore('media').put({ filename, blob });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  }
+
+  function flashPill(msg, color = '#4ade80') {
+    const p = document.getElementById('syncPill');
+    p.textContent = msg;
+    p.style.color = color;
+    p.style.display = 'block';
+    setTimeout(() => { p.style.display = 'none'; }, 3000);
+  }
+
+  function goFullscreen() {
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+    if ('wakeLock' in navigator) {
+      navigator.wakeLock.request('screen').catch(() => {});
+    }
+  }
+
+  function applyRotation(deg) {
+    const stage = document.getElementById('stage');
+    if (deg === 90 || deg === 270) {
+      stage.style.width = '100vh';
+      stage.style.height = '100vw';
+    } else {
+      stage.style.width = '100vw';
+      stage.style.height = '100vh';
+    }
+    stage.style.transform = `translate(-50%, -50%) rotate(${deg || 0}deg)`;
+  }
+
+  function applyTicker(ticker) {
+    const box = document.getElementById('tickerBox');
+    const span = document.getElementById('tickerText');
+    if (ticker && ticker.enabled && ticker.text) {
+      box.style.background = ticker.bgColor || '#B91C1C';
+      box.style.color = ticker.textColor || '#FFFFFF';
+      span.textContent = `${ticker.text}   •   ${ticker.text}   •   ${ticker.text}`;
+      box.style.display = 'block';
+    } else {
+      box.style.display = 'none';
+    }
+  }
+
+  function showAlert(text, seconds) {
+    if (!text) return;
+    clearTimeout(alertTimer);
+    const box = document.getElementById('alertBox');
+    box.textContent = text;
+    box.style.display = 'block';
+    alertTimer = setTimeout(() => { box.style.display = 'none'; }, (seconds || 15) * 1000);
+  }
+
+  async function playSlide() {
+    clearTimeout(slideTimer);
+    if (!activeSlides.length) {
+      document.getElementById('waiting').style.display = 'flex';
+      return;
+    }
+    document.getElementById('waiting').style.display = 'none';
+
+    const item = activeSlides[slideIdx % activeSlides.length];
+    const blob = await getCachedBlob(item.filename);
+    if (!blob) {
+      if (activeSlides.length > 1) {
+        slideIdx++;
+        slideTimer = setTimeout(playSlide, 1000);
+      }
+      return;
+    }
+
+    if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+    currentBlobUrl = URL.createObjectURL(blob);
+
+    const img = document.getElementById('slideImg');
+    const vid = document.getElementById('slideVid');
+
+    if (item.type === 'video') {
+      img.style.display = 'none';
+      vid.style.display = 'block';
+      vid.src = currentBlobUrl;
+      vid.loop = activeSlides.length === 1;
+      vid.onended = () => {
+        if (activeSlides.length > 1) {
+          slideIdx = (slideIdx + 1) % activeSlides.length;
+          playSlide();
+        }
+      };
+      vid.play().catch(() => {});
+    } else {
+      vid.pause();
+      vid.style.display = 'none';
+      img.style.display = 'block';
+      img.src = currentBlobUrl;
+      if (activeSlides.length > 1) {
+        slideTimer = setTimeout(() => {
+          slideIdx = (slideIdx + 1) % activeSlides.length;
+          playSlide();
+        }, (item.durationSec || 8) * 1000);
+      }
+    }
+  }
+
+  async function syncFromController() {
+    try {
+      const res = await fetch('/api/state', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const st = data.state || {};
+
+      applyRotation(st.rotation || 0);
+      applyTicker(st.ticker);
+
+      if (data.alert && data.alert.id && data.alert.id !== lastAlertId) {
+        lastAlertId = data.alert.id;
+        showAlert(data.alert.text, data.alert.seconds);
+      }
+
+      const incomingSlides = st.slides || [];
+      const sig = JSON.stringify(incomingSlides);
+      if (sig !== lastSlidesSignature) {
+        // Cache every new photo/video locally in IndexedDB so playback continues offline
+        for (const s of incomingSlides) {
+          const existing = await getCachedBlob(s.filename);
+          if (!existing) {
+            flashPill('Downloading ' + (s.label || s.filename) + '...');
+            const mediaRes = await fetch('/media/' + encodeURIComponent(s.filename));
+            if (mediaRes.ok) {
+              const blob = await mediaRes.blob();
+              await putCachedBlob(s.filename, blob);
+            }
+          }
+        }
+        lastSlidesSignature = sig;
+        activeSlides = incomingSlides;
+        localStorage.setItem('sb_zeroapk_state', JSON.stringify(st));
+        slideIdx = 0;
+        flashPill('Display Updated & Cached Offline');
+        playSlide();
+      }
+    } catch (_) {
+      // Controller phone disconnected or left: silently continue offline loop from IndexedDB
+    }
+  }
+
+  (async () => {
+    db = await openDb();
+    try {
+      const saved = JSON.parse(localStorage.getItem('sb_zeroapk_state') || 'null');
+      if (saved) {
+        applyRotation(saved.rotation || 0);
+        applyTicker(saved.ticker);
+        activeSlides = saved.slides || [];
+        lastSlidesSignature = JSON.stringify(activeSlides);
+        if (activeSlides.length > 0) playSlide();
+      }
+    } catch (_) {}
+
+    await syncFromController();
+    setInterval(syncFromController, 4000);
+  })();
+</script>
+</body>
+</html>
