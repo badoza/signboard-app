@@ -78,19 +78,29 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnPickPhoto).setOnClickListener {
-            if (connectedEndpointId == null) return@setOnClickListener needConnect()
+            if (connectedEndpointId == null) {
+                needConnect()
+                return@setOnClickListener
+            }
             pickingVideo = false
             mediaPicker.launch("image/*")
         }
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
-            if (connectedEndpointId == null) return@setOnClickListener needConnect()
+            if (connectedEndpointId == null) {
+                needConnect()
+                return@setOnClickListener
+            }
             pickingVideo = true
             mediaPicker.launch("video/*")
         }
 
         findViewById<Button>(R.id.btnSendTicker).setOnClickListener {
-            val ep = connectedEndpointId ?: return@setOnClickListener needConnect()
+            val ep = connectedEndpointId
+            if (ep == null) {
+                needConnect()
+                return@setOnClickListener
+            }
             val text = inputMsg.text.toString().trim()
             val cmd = JSONObject().apply {
                 put("cmd", "ticker")
@@ -104,7 +114,11 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnSendAlert).setOnClickListener {
-            val ep = connectedEndpointId ?: return@setOnClickListener needConnect()
+            val ep = connectedEndpointId
+            if (ep == null) {
+                needConnect()
+                return@setOnClickListener
+            }
             val text = inputMsg.text.toString().trim()
             if (text.isEmpty()) return@setOnClickListener
             val cmd = JSONObject().apply {
@@ -117,7 +131,11 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearSlides).setOnClickListener {
-            val ep = connectedEndpointId ?: return@setOnClickListener needConnect()
+            val ep = connectedEndpointId
+            if (ep == null) {
+                needConnect()
+                return@setOnClickListener
+            }
             engine.sendCommand(ep, JSONObject().put("cmd", "clear_slides"))
             Toast.makeText(this, "Cleared display slides", Toast.LENGTH_SHORT).show()
         }
