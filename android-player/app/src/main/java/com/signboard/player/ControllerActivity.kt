@@ -1,7 +1,21 @@
 package com.signboard.player
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelUuid
 import android.provider.OpenableColumns
 import android.widget.Button
 import android.widget.EditText
@@ -10,29 +24,137 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 class ControllerActivity : AppCompatActivity() {
+
+    private enum class ConnMode { NONE, WIFI, AIRLINK, BLE }
+
+    private data class DiscoveredDisplay(
+        val key: String,
+        val label: String,
+        val mode: ConnMode,
+        val endpointId: String = "",
+        val host: String = "",
+        val port: Int = 8080,
+        val bleDevice: BluetoothDevice? = null
+    )
 
     private lateinit var engine: NearbySignageEngine
     private lateinit var statusText: TextView
     private lateinit var deviceList: LinearLayout
     private lateinit var inputMsg: EditText
+    private lateinit var inputManualIp: EditText
 
-    private val discovered = linkedMapOf<String, String>()
-    private var connectedEndpointId: String? = null
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val discovered = linkedMapOf<String, DiscoveredDisplay>()
+
+    private var activeMode = ConnMode.NONE
+    private var activeEndpointId: String? = null
+    private var activeWifiBaseUrl: String? = null
+    private var activeDisplayLabel: String = ""
+
+    private var nsdManager: NsdManager? = null
+    private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+    private val nsdResolveQueue = ArrayDeque<NsdServiceInfo>()
+    private var isResolvingNsd = false
+
+    private var bleScanner: BluetoothLeScanner? = null
+    private var bleScanning = false
+    private var bleGatt: BluetoothGatt? = null
+    private var bleCmdChar: BluetoothGattCharacteristic? = null
+
     private var pickingVideo = false
 
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        startAllScans()
+    }
+
     private val mediaPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        val ep = connectedEndpointId
-        if (uri == null || ep == null) return@registerForActivityResult
+        if (uri == null) return@registerForActivityResult
         val name = queryFilename(uri) ?: if (pickingVideo) "video.mp4" else "photo.jpg"
-        val ok = engine.sendMediaUri(ep, uri, name, pickingVideo, 8, name)
-        Toast.makeText(
-            this,
-            if (ok) "Pushing $name directly offline..." else "Failed to read file",
-            Toast.LENGTH_SHORT
-        ).show()
+        when (activeMode) {
+            ConnMode.AIRLINK -> {
+                val ep = activeEndpointId ?: return@registerForActivityResult
+                val ok = engine.sendMediaUri(ep, uri, name, pickingVideo, 8, name)
+                toast(if (ok) "Pushing $name offline via AirLink..." else "Failed to read file")
+            }
+            ConnMode.WIFI -> {
+                val base = activeWifiBaseUrl ?: return@registerForActivityResult
+                toast("Uploading $name over Wi-Fi...")
+                sendWifiMedia(base, uri, name, pickingVideo)
+            }
+            ConnMode.BLE -> {
+                toast("Bluetooth-only supports text tickers & alerts. Turn ON Wi-Fi (or tap Wake Hotspot) to send photos/videos.")
+            }
+            ConnMode.NONE -> needConnect()
+        }
+    }
+
+    private val bleScanCallback = object : ScanCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device ?: return
+            val addr = device.address ?: return
+            val name = result.scanRecord?.deviceName ?: device.name ?: "SignBoard-$addr"
+            val key = "ble_$addr"
+            if (!discovered.containsKey(key)) {
+                discovered[key] = DiscoveredDisplay(
+                    key = key,
+                    label = "[Bluetooth Only] $name",
+                    mode = ConnMode.BLE,
+                    bleDevice = device
+                )
+                runOnUiThread { renderDevices() }
+            }
+        }
+    }
+
+    private val bleGattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                bleGatt = gatt
+                if (!gatt.requestMtu(512)) {
+                    gatt.discoverServices()
+                }
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                if (activeMode == ConnMode.BLE) {
+                    activeMode = ConnMode.NONE
+                    bleCmdChar = null
+                    runOnUiThread { statusText.text = "Bluetooth disconnected. Tap Scan to reconnect." }
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            gatt.discoverServices()
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            val svc = gatt.getService(BleSignageServer.SERVICE_UUID)
+            val ch = svc?.getCharacteristic(BleSignageServer.CHAR_CMD_UUID)
+            if (ch != null) {
+                bleCmdChar = ch
+                activeMode = ConnMode.BLE
+                runOnUiThread {
+                    statusText.text = "CONNECTED (Bluetooth Only): $activeDisplayLabel\nInstant Tickers, Alerts & Hotspot Wake ready."
+                    toast("Connected via Bluetooth!")
+                }
+            } else {
+                runOnUiThread { statusText.text = "BLE connected, but SignBoard service not found." }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,43 +164,64 @@ class ControllerActivity : AppCompatActivity() {
         statusText = findViewById(R.id.ctrlStatus)
         deviceList = findViewById(R.id.deviceListContainer)
         inputMsg = findViewById(R.id.inputLiveMsg)
+        inputManualIp = findViewById(R.id.inputManualIp)
 
         engine = NearbySignageEngine(this)
         engine.onStatus = { msg -> runOnUiThread { statusText.text = msg } }
         engine.onEndpointFound = { id, name ->
             runOnUiThread {
-                discovered[id] = name
+                val key = "air_$id"
+                discovered[key] = DiscoveredDisplay(
+                    key = key,
+                    label = "[Offline BT+WiFi] $name",
+                    mode = ConnMode.AIRLINK,
+                    endpointId = id
+                )
                 renderDevices()
             }
         }
         engine.onEndpointLost = { id ->
             runOnUiThread {
-                discovered.remove(id)
+                discovered.remove("air_$id")
                 renderDevices()
             }
         }
         engine.onConnected = { id, name ->
             runOnUiThread {
-                connectedEndpointId = id
-                statusText.text = "CONNECTED OFFLINE TO: $name"
-                Toast.makeText(this, "Connected to $name!", Toast.LENGTH_SHORT).show()
+                activeMode = ConnMode.AIRLINK
+                activeEndpointId = id
+                activeDisplayLabel = name
+                statusText.text = "CONNECTED OFFLINE (BT + Wi-Fi Direct): $name"
+                toast("Connected offline to $name!")
             }
         }
         engine.onDisconnected = { id ->
             runOnUiThread {
-                if (connectedEndpointId == id) connectedEndpointId = null
-                statusText.text = "Disconnected. Tap Scan to reconnect."
+                if (activeEndpointId == id) {
+                    activeEndpointId = null
+                    if (activeMode == ConnMode.AIRLINK) activeMode = ConnMode.NONE
+                }
+                statusText.text = "AirLink disconnected. Tap Scan to reconnect."
             }
         }
 
         findViewById<Button>(R.id.btnScan).setOnClickListener {
-            discovered.clear()
-            renderDevices()
-            engine.startDiscovery()
+            ensurePermissionsAndScan()
+        }
+
+        findViewById<Button>(R.id.btnConnectIp).setOnClickListener {
+            val raw = inputManualIp.text.toString().trim()
+            if (raw.isEmpty()) {
+                toast("Enter IP shown under Display QR (e.g. 192.168.1.15:8080)")
+                return@setOnClickListener
+            }
+            val clean = raw.removePrefix("http://").removePrefix("https://").trimEnd('/')
+            val withPort = if (clean.contains(":")) clean else "$clean:8080"
+            connectWifiUrl("http://$withPort", "Manual Wi-Fi ($withPort)")
         }
 
         findViewById<Button>(R.id.btnPickPhoto).setOnClickListener {
-            if (connectedEndpointId == null) {
+            if (activeMode == ConnMode.NONE) {
                 needConnect()
                 return@setOnClickListener
             }
@@ -87,7 +230,7 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
-            if (connectedEndpointId == null) {
+            if (activeMode == ConnMode.NONE) {
                 needConnect()
                 return@setOnClickListener
             }
@@ -96,64 +239,383 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnSendTicker).setOnClickListener {
-            val ep = connectedEndpointId
-            if (ep == null) {
-                needConnect()
-                return@setOnClickListener
-            }
             val text = inputMsg.text.toString().trim()
-            val cmd = JSONObject().apply {
-                put("cmd", "ticker")
-                put("enabled", text.isNotEmpty())
-                put("text", text)
-                put("bg", "#B91C1C")
-                put("fg", "#FFFFFF")
-            }
-            engine.sendCommand(ep, cmd)
-            Toast.makeText(this, "Ticker updated offline!", Toast.LENGTH_SHORT).show()
+            sendAction(
+                airAndBleCmd = JSONObject().apply {
+                    put("cmd", "ticker")
+                    put("enabled", text.isNotEmpty())
+                    put("text", text)
+                    put("bg", "#B91C1C")
+                    put("fg", "#FFFFFF")
+                },
+                wifiPath = "/api/ticker",
+                wifiJson = JSONObject().apply {
+                    put("enabled", text.isNotEmpty())
+                    put("text", text)
+                    put("bgColor", "#B91C1C")
+                    put("textColor", "#FFFFFF")
+                },
+                successMsg = "Scrolling ticker updated!"
+            )
         }
 
         findViewById<Button>(R.id.btnSendAlert).setOnClickListener {
-            val ep = connectedEndpointId
-            if (ep == null) {
-                needConnect()
+            val text = inputMsg.text.toString().trim()
+            if (text.isEmpty()) {
+                toast("Type an announcement message first")
                 return@setOnClickListener
             }
-            val text = inputMsg.text.toString().trim()
-            if (text.isEmpty()) return@setOnClickListener
-            val cmd = JSONObject().apply {
-                put("cmd", "alert")
-                put("text", text)
-                put("seconds", 15)
+            sendAction(
+                airAndBleCmd = JSONObject().apply {
+                    put("cmd", "alert")
+                    put("text", text)
+                    put("seconds", 15)
+                },
+                wifiPath = "/api/alert",
+                wifiJson = JSONObject().apply {
+                    put("text", text)
+                    put("seconds", 15)
+                },
+                successMsg = "Flash Alert Broadcasted!"
+            )
+        }
+
+        findViewById<Button>(R.id.btnWakeHotspot).setOnClickListener {
+            if (activeMode == ConnMode.BLE || activeMode == ConnMode.AIRLINK) {
+                sendAction(
+                    airAndBleCmd = JSONObject().apply {
+                        put("cmd", "hotspot")
+                        put("enabled", true)
+                    },
+                    wifiPath = "",
+                    wifiJson = JSONObject(),
+                    successMsg = "Hotspot wake command sent to Display!"
+                )
+            } else {
+                toast("Connect via Bluetooth or AirLink first to wake the display's Hotspot")
             }
-            engine.sendCommand(ep, cmd)
-            Toast.makeText(this, "Flash Alert Sent!", Toast.LENGTH_SHORT).show()
         }
 
         findViewById<Button>(R.id.btnClearSlides).setOnClickListener {
-            val ep = connectedEndpointId
-            if (ep == null) {
-                needConnect()
-                return@setOnClickListener
+            sendAction(
+                airAndBleCmd = JSONObject().put("cmd", "clear_slides"),
+                wifiPath = "/api/clear",
+                wifiJson = JSONObject(),
+                successMsg = "Cleared all slides on display!"
+            )
+        }
+
+        // Start scanning immediately on open
+        ensurePermissionsAndScan()
+    }
+
+    private fun ensurePermissionsAndScan() {
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            startAllScans()
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun startAllScans() {
+        discovered.clear()
+        renderDevices()
+        statusText.text = "Scanning Same Wi-Fi + Offline AirLink + Bluetooth...\n(Make sure SignBoard Player is open on the target device & Location is ON)"
+
+        // 1. Same Wi-Fi Auto-Discovery (NSD / mDNS)
+        startNsdDiscovery()
+
+        // 2. Direct Offline BT + Wi-Fi Direct (AirLink)
+        engine.startDiscovery()
+
+        // 3. Bluetooth-Only Scanner (BLE)
+        startBleScan()
+    }
+
+    private fun startNsdDiscovery() {
+        stopNsdDiscovery()
+        try {
+            nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {}
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (serviceInfo.serviceType.contains("_signboard")) {
+                        enqueueNsdResolve(serviceInfo)
+                    }
+                }
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
-            engine.sendCommand(ep, JSONObject().put("cmd", "clear_slides"))
-            Toast.makeText(this, "Cleared display slides", Toast.LENGTH_SHORT).show()
+            nsdDiscoveryListener = listener
+            nsdManager?.discoverServices(MainActivity.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    private fun enqueueNsdResolve(info: NsdServiceInfo) {
+        nsdResolveQueue.addLast(info)
+        if (!isResolvingNsd) resolveNextNsd()
+    }
+
+    @Suppress("DEPRECATION")
+    @Synchronized
+    private fun resolveNextNsd() {
+        val next = nsdResolveQueue.pollFirst() ?: run {
+            isResolvingNsd = false
+            return
+        }
+        isResolvingNsd = true
+        try {
+            nsdManager?.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    resolveNextNsd()
+                }
+
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    val ip = serviceInfo.host?.hostAddress
+                    val port = serviceInfo.port
+                    if (!ip.isNullOrEmpty()) {
+                        val key = "wifi_$ip:$port"
+                        discovered[key] = DiscoveredDisplay(
+                            key = key,
+                            label = "[Same Wi-Fi] ${serviceInfo.serviceName} ($ip)",
+                            mode = ConnMode.WIFI,
+                            host = ip,
+                            port = port
+                        )
+                        runOnUiThread { renderDevices() }
+                    }
+                    resolveNextNsd()
+                }
+            })
+        } catch (_: Exception) {
+            isResolvingNsd = false
+        }
+    }
+
+    private fun stopNsdDiscovery() {
+        try {
+            nsdDiscoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
+        } catch (_: Exception) {
+        } finally {
+            nsdDiscoveryListener = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startBleScan() {
+        stopBleScan()
+        try {
+            val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
+            val adapter = mgr.adapter ?: return
+            if (!adapter.isEnabled) return
+            bleScanner = adapter.bluetoothLeScanner ?: return
+            val filter = ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid(BleSignageServer.SERVICE_UUID))
+                .build()
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+            bleScanner?.startScan(listOf(filter), settings, bleScanCallback)
+            bleScanning = true
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBleScan() {
+        try {
+            if (bleScanning) bleScanner?.stopScan(bleScanCallback)
+        } catch (_: Exception) {
+        } finally {
+            bleScanning = false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToItem(item: DiscoveredDisplay) {
+        activeDisplayLabel = item.label
+        when (item.mode) {
+            ConnMode.WIFI -> connectWifiUrl("http://${item.host}:${item.port}", item.label)
+            ConnMode.AIRLINK -> engine.connectToDisplay(item.endpointId)
+            ConnMode.BLE -> {
+                stopBleScan()
+                bleGatt?.close()
+                statusText.text = "Connecting over Bluetooth to ${item.label}..."
+                item.bleDevice?.connectGatt(this, false, bleGattCallback, BluetoothDevice.TRANSPORT_LE)
+            }
+            ConnMode.NONE -> {}
+        }
+    }
+
+    private fun connectWifiUrl(baseUrl: String, label: String) {
+        statusText.text = "Testing Wi-Fi connection to $baseUrl..."
+        bgExecutor.execute {
+            try {
+                val conn = URL("$baseUrl/api/state").openConnection() as HttpURLConnection
+                conn.connectTimeout = 4000
+                conn.readTimeout = 4000
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) {
+                    activeMode = ConnMode.WIFI
+                    activeWifiBaseUrl = baseUrl
+                    activeDisplayLabel = label
+                    runOnUiThread {
+                        statusText.text = "CONNECTED (Wi-Fi): $label"
+                        toast("Connected over Wi-Fi!")
+                    }
+                } else {
+                    runOnUiThread { statusText.text = "Display replied HTTP $code" }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    statusText.text = "Wi-Fi connect failed: ${e.message}\n(Check both devices are on same Wi-Fi & Mobile Data is OFF)"
+                }
+            }
+        }
+    }
+
+    private fun sendAction(
+        airAndBleCmd: JSONObject,
+        wifiPath: String,
+        wifiJson: JSONObject,
+        successMsg: String
+    ) {
+        when (activeMode) {
+            ConnMode.AIRLINK -> {
+                val ep = activeEndpointId ?: return needConnect()
+                engine.sendCommand(ep, airAndBleCmd)
+                toast(successMsg)
+            }
+            ConnMode.BLE -> {
+                if (writeBleJson(airAndBleCmd)) toast(successMsg)
+                else toast("Bluetooth write failed. Reconnect and try again.")
+            }
+            ConnMode.WIFI -> {
+                val base = activeWifiBaseUrl ?: return needConnect()
+                if (wifiPath.isEmpty()) return
+                sendWifiJson("$base$wifiPath", wifiJson, successMsg)
+            }
+            ConnMode.NONE -> needConnect()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun writeBleJson(json: JSONObject): Boolean {
+        val gatt = bleGatt ?: return false
+        val ch = bleCmdChar ?: return false
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+            } else {
+                ch.value = bytes
+                gatt.writeCharacteristic(ch)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sendWifiJson(fullUrl: String, json: JSONObject, successMsg: String) {
+        bgExecutor.execute {
+            try {
+                val bytes = json.toString().toByteArray(Charsets.UTF_8)
+                val conn = URL(fullUrl).openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 5000
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(bytes) }
+                val ok = conn.responseCode in 200..299
+                conn.disconnect()
+                runOnUiThread { toast(if (ok) successMsg else "Display returned error") }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Wi-Fi error: ${e.message}") }
+            }
+        }
+    }
+
+    private fun sendWifiMedia(baseUrl: String, uri: Uri, filename: String, isVideo: Boolean) {
+        bgExecutor.execute {
+            val tmpFile = File(cacheDir, "upload_${System.currentTimeMillis()}.tmp")
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpFile).use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Cannot read selected file")
+
+                val conn = URL("$baseUrl/api/upload").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 60_000
+                conn.setFixedLengthStreamingMode(tmpFile.length())
+                conn.setRequestProperty("X-Filename", filename)
+                conn.setRequestProperty("X-Type", if (isVideo) "video" else "image")
+                conn.setRequestProperty("X-Duration", "8")
+                conn.setRequestProperty("X-Label", filename)
+
+                tmpFile.inputStream().use { input ->
+                    conn.outputStream.use { output -> input.copyTo(output) }
+                }
+                val ok = conn.responseCode in 200..299
+                conn.disconnect()
+                runOnUiThread {
+                    toast(if (ok) "Displayed $filename on board!" else "Upload failed")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Wi-Fi upload failed: ${e.message}") }
+            } finally {
+                if (tmpFile.exists()) tmpFile.delete()
+            }
         }
     }
 
     private fun renderDevices() {
         deviceList.removeAllViews()
-        discovered.forEach { (id, name) ->
+        if (discovered.isEmpty()) {
+            val hint = TextView(this).apply {
+                text = "Searching... Keep SignBoard Player open on the Display device."
+                setTextColor(0xFF94A3B8.toInt())
+                textSize = 12f
+            }
+            deviceList.addView(hint)
+            return
+        }
+        discovered.values.forEach { item ->
             val btn = Button(this).apply {
-                text = "Tap to Connect: $name"
-                setOnClickListener { engine.connectToDisplay(id) }
+                text = item.label
+                setOnClickListener { connectToItem(item) }
             }
             deviceList.addView(btn)
         }
     }
 
     private fun needConnect() {
-        Toast.makeText(this, "Scan and connect to a nearby display first", Toast.LENGTH_SHORT).show()
+        toast("Tap a discovered display (or enter its Wi-Fi IP) first")
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun queryFilename(uri: Uri): String? {
@@ -164,8 +626,13 @@ class ControllerActivity : AppCompatActivity() {
         return null
     }
 
+    @SuppressLint("MissingPermission")
     override fun onDestroy() {
         super.onDestroy()
+        stopNsdDiscovery()
+        stopBleScan()
+        bleGatt?.close()
         engine.stopAll()
+        bgExecutor.shutdownNow()
     }
 }
