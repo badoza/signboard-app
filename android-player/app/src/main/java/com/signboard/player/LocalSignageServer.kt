@@ -19,6 +19,9 @@ class LocalSignageServer(
 ) : NanoHTTPD(port) {
 
     private val gson = Gson()
+    @Volatile private var lastAlertId: Long = 0L
+    @Volatile private var lastAlertText: String = ""
+    @Volatile private var lastAlertSec: Int = 15
 
     override fun serve(session: IHTTPSession): Response {
         if (session.method == Method.OPTIONS) {
@@ -34,10 +37,20 @@ class LocalSignageServer(
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
                 }
 
+                session.method == Method.GET && (uri == "/screen" || uri == "/screen.html") -> {
+                    val html = context.assets.open("screen.html").bufferedReader().use { it.readText() }
+                    newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+                }
+
                 session.method == Method.GET && uri == "/api/state" -> {
                     val payload = mapOf(
                         "state" to store.load(),
-                        "meta" to getConnectionMeta()
+                        "meta" to getConnectionMeta(),
+                        "alert" to mapOf(
+                            "id" to lastAlertId,
+                            "text" to lastAlertText,
+                            "seconds" to lastAlertSec
+                        )
                     )
                     jsonOk(gson.toJson(payload))
                 }
@@ -140,7 +153,12 @@ class LocalSignageServer(
         val json = JSONObject(readSmallBody(session))
         val text = json.optString("text", "").trim()
         val seconds = json.optInt("seconds", 15).coerceIn(3, 120)
-        if (text.isNotEmpty()) onFlashAlert(text, seconds)
+        if (text.isNotEmpty()) {
+            lastAlertId = System.currentTimeMillis()
+            lastAlertText = text
+            lastAlertSec = seconds
+            onFlashAlert(text, seconds)
+        }
         return jsonOk("""{"ok":true}""")
     }
 
