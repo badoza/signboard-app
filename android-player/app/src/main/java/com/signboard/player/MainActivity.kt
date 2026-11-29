@@ -3,6 +3,7 @@ package com.signboard.player
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -18,6 +19,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -57,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var httpServer: LocalSignageServer? = null
     private var bleServer: BleSignageServer? = null
+    private var airLinkEngine: NearbySignageEngine? = null
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
 
     private var hotspotSsid: String = ""
@@ -118,11 +121,25 @@ class MainActivity : AppCompatActivity() {
             lastTapTime = now
         }
 
+        findViewById<Button>(R.id.openControllerBtn).setOnClickListener {
+            airLinkEngine?.stopAll()
+            airLinkEngine = null
+            startActivity(Intent(this, ControllerActivity::class.java))
+        }
+
         currentState = store.load()
         applyStateToUi(currentState, restartSlides = true)
 
         requestRuntimePermissions()
         mainHandler.postDelayed(cloudPollRunnable, 15_000L)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Restart AirLink advertising if returning from ControllerActivity
+        if (httpServer != null && airLinkEngine == null) {
+            startAirLink()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -162,6 +179,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
         }
 
         val missing = perms.filter {
@@ -210,7 +228,37 @@ class MainActivity : AppCompatActivity() {
             bleActive = bleServer?.start() == true
         }
 
+        startAirLink()
         refreshOverlayInfo()
+    }
+
+    private fun startAirLink() {
+        if (airLinkEngine != null) return
+        airLinkEngine = NearbySignageEngine(this, store).apply {
+            onStatus = { msg -> runOnUiThread { showStatus(msg) } }
+            onCommandReceived = { cmd ->
+                runOnUiThread {
+                    if (cmd.optString("cmd") == "clear_slides") {
+                        currentState.slides.forEach { store.deleteMediaFile(it.filename) }
+                        currentState = currentState.copy(slides = emptyList())
+                        store.save(currentState)
+                        applyStateToUi(currentState, restartSlides = true)
+                        showStatus("Slides cleared via AirLink")
+                    } else {
+                        handleBleCommand(cmd)
+                    }
+                }
+            }
+            onSlideReceived = { slide ->
+                runOnUiThread {
+                    currentState = currentState.copy(slides = currentState.slides + slide)
+                    store.save(currentState)
+                    applyStateToUi(currentState, restartSlides = true)
+                    showStatus("AirLink Received: ${slide.label}")
+                }
+            }
+            startAdvertising()
+        }
     }
 
     private fun handleBleCommand(json: JSONObject) {
@@ -225,7 +273,7 @@ class MainActivity : AppCompatActivity() {
                 currentState = currentState.copy(ticker = ticker)
                 store.save(currentState)
                 applyTicker(ticker)
-                showStatus("BLE Ticker Updated")
+                showStatus("Live Ticker Updated")
             }
             "alert" -> {
                 val msg = json.optString("text", "")
@@ -238,7 +286,7 @@ class MainActivity : AppCompatActivity() {
                     currentState = currentState.copy(rotation = deg)
                     store.save(currentState)
                     applyRotation(deg)
-                    showStatus("Rotated $deg deg via BLE")
+                    showStatus("Rotated $deg deg")
                 }
             }
             "hotspot" -> {
@@ -444,7 +492,7 @@ class MainActivity : AppCompatActivity() {
         if (hotspotSsid.isNotEmpty()) {
             lines.append("\nOffline Wi-Fi Hotspot ACTIVE:\nSSID: $hotspotSsid\nPassword: $hotspotPass\n")
         } else {
-            lines.append("\nConnect phone to same Wi-Fi, OR double-tap / press UP to start Offline Hotspot\n")
+            lines.append("\nConnect directly via AirLink Controller OR same Wi-Fi / Offline Hotspot\n")
         }
         lines.append("\nBluetooth LE: ${if (bleActive) "READY (Instant Text Supported)" else "Unavailable on this hardware"}")
 
@@ -571,6 +619,7 @@ class MainActivity : AppCompatActivity() {
         exoPlayer?.release()
         httpServer?.stop()
         bleServer?.stop()
+        airLinkEngine?.stopAll()
         hotspotReservation?.close()
         bgExecutor.shutdownNow()
     }
