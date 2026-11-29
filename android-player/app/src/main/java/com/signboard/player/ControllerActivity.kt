@@ -5,17 +5,22 @@ import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
-import android.os.ParcelUuid
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.widget.Button
 import android.widget.EditText
@@ -29,13 +34,18 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
 import java.net.URL
 import java.util.ArrayDeque
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class ControllerActivity : AppCompatActivity() {
 
-    private enum class ConnMode { NONE, WIFI, AIRLINK, BLE }
+    private enum class ConnMode { NONE, WIFI, AIRLINK, BLE, DLNA }
 
     private data class DiscoveredDisplay(
         val key: String,
@@ -44,23 +54,56 @@ class ControllerActivity : AppCompatActivity() {
         val endpointId: String = "",
         val host: String = "",
         val port: Int = 8080,
-        val bleDevice: BluetoothDevice? = null
+        val bleDevice: BluetoothDevice? = null,
+        val dlnaDevice: DlnaDevice? = null
     )
 
+    private lateinit var store: PlaylistStore
     private lateinit var engine: NearbySignageEngine
+    private lateinit var dlnaCaster: DlnaSmartTvCaster
     private lateinit var statusText: TextView
     private lateinit var deviceList: LinearLayout
     private lateinit var inputMsg: EditText
     private lateinit var inputManualIp: EditText
+    private lateinit var btnLoopDlna: Button
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val scanPool = Executors.newFixedThreadPool(24)
     private val discovered = linkedMapOf<String, DiscoveredDisplay>()
 
     private var activeMode = ConnMode.NONE
     private var activeEndpointId: String? = null
     private var activeWifiBaseUrl: String? = null
+    private var activeDlnaDevice: DlnaDevice? = null
     private var activeDisplayLabel: String = ""
 
+    private var dlnaLoopActive = false
+    private var dlnaLoopIndex = 0
+    private val dlnaLoopRunnable = object : Runnable {
+        override fun run() {
+            if (!dlnaLoopActive || activeMode != ConnMode.DLNA) return
+            val tv = activeDlnaDevice ?: return
+            val slides = store.load().slides
+            if (slides.isEmpty()) {
+                stopDlnaLoop()
+                toast("Add at least 1 photo/video first")
+                return
+            }
+            val slide = slides[dlnaLoopIndex % slides.size]
+            dlnaLoopIndex = (dlnaLoopIndex + 1) % slides.size
+            castStoredFileToTv(tv, slide.filename, slide.type == "video", slide.label.ifEmpty { "SignBoard Ad" })
+            val waitSec = if (slide.type == "video") 25 else slide.durationSec.coerceIn(5, 120)
+            mainHandler.postDelayed(this, waitSec * 1000L)
+        }
+    }
+
+    private var tvDiag = "Idle"
+    private var wifiDiag = "Idle"
+    private var airDiag = "Idle"
+    private var bleDiag = "Idle"
+
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var nsdManager: NsdManager? = null
     private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
     private val nsdResolveQueue = ArrayDeque<NsdServiceInfo>()
@@ -83,6 +126,11 @@ class ControllerActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         val name = queryFilename(uri) ?: if (pickingVideo) "video.mp4" else "photo.jpg"
         when (activeMode) {
+            ConnMode.DLNA -> {
+                val tv = activeDlnaDevice ?: return@registerForActivityResult
+                toast("Casting $name directly to ${tv.friendlyName}...")
+                saveUriAndCastToDlna(tv, uri, name, pickingVideo)
+            }
             ConnMode.AIRLINK -> {
                 val ep = activeEndpointId ?: return@registerForActivityResult
                 val ok = engine.sendMediaUri(ep, uri, name, pickingVideo, 8, name)
@@ -94,7 +142,7 @@ class ControllerActivity : AppCompatActivity() {
                 sendWifiMedia(base, uri, name, pickingVideo)
             }
             ConnMode.BLE -> {
-                toast("Bluetooth-only supports text tickers & alerts. Turn ON Wi-Fi (or tap Wake Hotspot) to send photos/videos.")
+                toast("Bluetooth-only supports text tickers & alerts. Turn ON Wi-Fi or tap Wake Hotspot for photos/videos.")
             }
             ConnMode.NONE -> needConnect()
         }
@@ -103,18 +151,32 @@ class ControllerActivity : AppCompatActivity() {
     private val bleScanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val uuids = result.scanRecord?.serviceUuids ?: return
+            if (uuids.none { it.uuid == BleSignageServer.SERVICE_UUID }) return
+
             val device = result.device ?: return
             val addr = device.address ?: return
             val name = result.scanRecord?.deviceName ?: device.name ?: "SignBoard-$addr"
             val key = "ble_$addr"
-            if (!discovered.containsKey(key)) {
-                discovered[key] = DiscoveredDisplay(
-                    key = key,
-                    label = "[Bluetooth Only] $name",
-                    mode = ConnMode.BLE,
-                    bleDevice = device
-                )
-                runOnUiThread { renderDevices() }
+            runOnUiThread {
+                if (!discovered.containsKey(key)) {
+                    discovered[key] = DiscoveredDisplay(
+                        key = key,
+                        label = "[Bluetooth Only] $name",
+                        mode = ConnMode.BLE,
+                        bleDevice = device
+                    )
+                    bleDiag = "Found $name"
+                    renderDevices()
+                    updateDiagStatus()
+                }
+            }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            runOnUiThread {
+                bleDiag = "Error $errorCode (Toggle Bluetooth OFF/ON)"
+                updateDiagStatus()
             }
         }
     }
@@ -124,14 +186,15 @@ class ControllerActivity : AppCompatActivity() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 bleGatt = gatt
-                if (!gatt.requestMtu(512)) {
-                    gatt.discoverServices()
-                }
+                if (!gatt.requestMtu(512)) gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 if (activeMode == ConnMode.BLE) {
                     activeMode = ConnMode.NONE
                     bleCmdChar = null
-                    runOnUiThread { statusText.text = "Bluetooth disconnected. Tap Scan to reconnect." }
+                    runOnUiThread {
+                        bleDiag = "Disconnected"
+                        updateDiagStatus()
+                    }
                 }
             }
         }
@@ -152,7 +215,10 @@ class ControllerActivity : AppCompatActivity() {
                     toast("Connected via Bluetooth!")
                 }
             } else {
-                runOnUiThread { statusText.text = "BLE connected, but SignBoard service not found." }
+                runOnUiThread {
+                    bleDiag = "Connected, service not found"
+                    updateDiagStatus()
+                }
             }
         }
     }
@@ -161,13 +227,22 @@ class ControllerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_controller)
 
+        store = PlaylistStore(this)
+        dlnaCaster = DlnaSmartTvCaster()
+
         statusText = findViewById(R.id.ctrlStatus)
         deviceList = findViewById(R.id.deviceListContainer)
         inputMsg = findViewById(R.id.inputLiveMsg)
         inputManualIp = findViewById(R.id.inputManualIp)
+        btnLoopDlna = findViewById(R.id.btnLoopDlna)
 
         engine = NearbySignageEngine(this)
-        engine.onStatus = { msg -> runOnUiThread { statusText.text = msg } }
+        engine.onStatus = { msg ->
+            runOnUiThread {
+                airDiag = msg
+                updateDiagStatus()
+            }
+        }
         engine.onEndpointFound = { id, name ->
             runOnUiThread {
                 val key = "air_$id"
@@ -177,7 +252,9 @@ class ControllerActivity : AppCompatActivity() {
                     mode = ConnMode.AIRLINK,
                     endpointId = id
                 )
+                airDiag = "Found $name"
                 renderDevices()
+                updateDiagStatus()
             }
         }
         engine.onEndpointLost = { id ->
@@ -188,6 +265,7 @@ class ControllerActivity : AppCompatActivity() {
         }
         engine.onConnected = { id, name ->
             runOnUiThread {
+                stopDlnaLoop()
                 activeMode = ConnMode.AIRLINK
                 activeEndpointId = id
                 activeDisplayLabel = name
@@ -201,7 +279,8 @@ class ControllerActivity : AppCompatActivity() {
                     activeEndpointId = null
                     if (activeMode == ConnMode.AIRLINK) activeMode = ConnMode.NONE
                 }
-                statusText.text = "AirLink disconnected. Tap Scan to reconnect."
+                airDiag = "Disconnected"
+                updateDiagStatus()
             }
         }
 
@@ -238,8 +317,34 @@ class ControllerActivity : AppCompatActivity() {
             mediaPicker.launch("video/*")
         }
 
+        btnLoopDlna.setOnClickListener {
+            if (activeMode != ConnMode.DLNA || activeDlnaDevice == null) {
+                toast("Select a [Smart TV - No APK] device from the scan list first")
+                return@setOnClickListener
+            }
+            if (dlnaLoopActive) {
+                stopDlnaLoop()
+            } else {
+                val slides = store.load().slides
+                if (slides.isEmpty()) {
+                    toast("Send at least 1 photo/video (or create one in Ad Studio at 127.0.0.1:8080) first")
+                    return@setOnClickListener
+                }
+                dlnaLoopActive = true
+                dlnaLoopIndex = 0
+                btnLoopDlna.text = "Stop Smart TV Slideshow Loop (${slides.size} slides)"
+                mainHandler.post(dlnaLoopRunnable)
+            }
+        }
+
         findViewById<Button>(R.id.btnSendTicker).setOnClickListener {
             val text = inputMsg.text.toString().trim()
+            if (activeMode == ConnMode.DLNA) {
+                val tv = activeDlnaDevice ?: return@setOnClickListener needConnect()
+                if (text.isEmpty()) return@setOnClickListener toast("Type your sales message first")
+                castGeneratedBannerToTv(tv, "SPECIAL OFFER", text, "#B91C1C", "#FACC15")
+                return@setOnClickListener
+            }
             sendAction(
                 airAndBleCmd = JSONObject().apply {
                     put("cmd", "ticker")
@@ -263,6 +368,11 @@ class ControllerActivity : AppCompatActivity() {
             val text = inputMsg.text.toString().trim()
             if (text.isEmpty()) {
                 toast("Type an announcement message first")
+                return@setOnClickListener
+            }
+            if (activeMode == ConnMode.DLNA) {
+                val tv = activeDlnaDevice ?: return@setOnClickListener needConnect()
+                castGeneratedBannerToTv(tv, "FLASH ALERT!", text, "#0F172A", "#38BDF8")
                 return@setOnClickListener
             }
             sendAction(
@@ -297,6 +407,14 @@ class ControllerActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearSlides).setOnClickListener {
+            if (activeMode == ConnMode.DLNA) {
+                stopDlnaLoop()
+                val cur = store.load()
+                cur.slides.forEach { store.deleteMediaFile(it.filename) }
+                store.save(cur.copy(slides = emptyList()))
+                toast("Cleared local Smart TV playlist")
+                return@setOnClickListener
+            }
             sendAction(
                 airAndBleCmd = JSONObject().put("cmd", "clear_slides"),
                 wifiPath = "/api/clear",
@@ -305,8 +423,18 @@ class ControllerActivity : AppCompatActivity() {
             )
         }
 
-        // Start scanning immediately on open
         ensurePermissionsAndScan()
+    }
+
+    private fun stopDlnaLoop() {
+        dlnaLoopActive = false
+        mainHandler.removeCallbacks(dlnaLoopRunnable)
+        btnLoopDlna.text = "Start Auto-Loop Slideshow on Smart TV (No APK)"
+    }
+
+    private fun updateDiagStatus() {
+        if (activeMode != ConnMode.NONE) return
+        statusText.text = "Smart TV (No APK): $tvDiag\nWi-Fi: $wifiDiag\nAirLink: $airDiag\nBLE: $bleDiag"
     }
 
     private fun ensurePermissionsAndScan() {
@@ -333,18 +461,253 @@ class ControllerActivity : AppCompatActivity() {
     }
 
     private fun startAllScans() {
+        stopDlnaLoop()
+        activeMode = ConnMode.NONE
         discovered.clear()
         renderDevices()
-        statusText.text = "Scanning Same Wi-Fi + Offline AirLink + Bluetooth...\n(Make sure SignBoard Player is open on the target device & Location is ON)"
+        tvDiag = "Scanning Smart TVs (DLNA)..."
+        wifiDiag = "Scanning mDNS + subnet..."
+        airDiag = "Starting..."
+        bleDiag = "Starting..."
+        updateDiagStatus()
 
-        // 1. Same Wi-Fi Auto-Discovery (NSD / mDNS)
+        acquireMulticastLock()
+        startDlnaDiscovery()
         startNsdDiscovery()
-
-        // 2. Direct Offline BT + Wi-Fi Direct (AirLink)
+        scanLocalWifiSubnet()
         engine.startDiscovery()
-
-        // 3. Bluetooth-Only Scanner (BLE)
         startBleScan()
+    }
+
+    private fun startDlnaDiscovery() {
+        dlnaCaster.discover(
+            onDeviceFound = { tv ->
+                runOnUiThread {
+                    val key = "dlna_${tv.udn}"
+                    discovered[key] = DiscoveredDisplay(
+                        key = key,
+                        label = "[Smart TV - No APK] ${tv.friendlyName} (${tv.host})",
+                        mode = ConnMode.DLNA,
+                        host = tv.host,
+                        dlnaDevice = tv
+                    )
+                    tvDiag = "Found ${tv.friendlyName}"
+                    renderDevices()
+                    updateDiagStatus()
+                }
+            },
+            onStatus = { msg ->
+                runOnUiThread {
+                    if (discovered.values.none { it.mode == ConnMode.DLNA }) {
+                        tvDiag = msg
+                        updateDiagStatus()
+                    }
+                }
+            }
+        )
+    }
+
+    private fun saveUriAndCastToDlna(tv: DlnaDevice, uri: Uri, rawName: String, isVideo: Boolean) {
+        bgExecutor.execute {
+            try {
+                val ext = rawName.substringAfterLast('.', if (isVideo) "mp4" else "jpg")
+                    .replace(Regex("[^a-zA-Z0-9]"), "")
+                    .ifEmpty { if (isVideo) "mp4" else "jpg" }
+                val id = UUID.randomUUID().toString().substring(0, 8)
+                val finalName = "tv_${System.currentTimeMillis()}_$id.$ext"
+                val dest = store.getMediaFile(finalName)
+
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Could not open selected file")
+
+                val cur = store.load()
+                val slide = SlideItem(id = id, filename = finalName, type = if (isVideo) "video" else "image", durationSec = 8, label = rawName)
+                store.save(cur.copy(slides = cur.slides + slide))
+
+                castStoredFileToTv(tv, finalName, isVideo, rawName)
+            } catch (e: Exception) {
+                runOnUiThread { toast("Cast failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun castGeneratedBannerToTv(
+        tv: DlnaDevice,
+        heading: String,
+        message: String,
+        bgHex: String,
+        accentHex: String
+    ) {
+        bgExecutor.execute {
+            try {
+                val bmp = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                canvas.drawColor(Color.parseColor(bgHex))
+
+                val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(accentHex)
+                    style = Paint.Style.STROKE
+                    strokeWidth = 24f
+                }
+                canvas.drawRect(40f, 40f, 1880f, 1040f, borderPaint)
+
+                val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(accentHex)
+                    textSize = 96f
+                    isFakeBoldText = true
+                    textAlign = Paint.Align.CENTER
+                }
+                canvas.drawText(heading, 960f, 260f, headPaint)
+
+                val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    textSize = 110f
+                    isFakeBoldText = true
+                    textAlign = Paint.Align.CENTER
+                }
+
+                // Wrap long offer text across up to 4 lines
+                val words = message.split(" ")
+                val lines = mutableListOf<String>()
+                var current = ""
+                for (w in words) {
+                    val test = if (current.isEmpty()) w else "$current $w"
+                    if (bodyPaint.measureText(test) > 1680f && current.isNotEmpty()) {
+                        lines.add(current)
+                        current = w
+                    } else {
+                        current = test
+                    }
+                }
+                if (current.isNotEmpty()) lines.add(current)
+
+                val startY = 540f - ((lines.size - 1) * 70f)
+                lines.take(4).forEachIndexed { idx, line ->
+                    canvas.drawText(line, 960f, startY + (idx * 140f), bodyPaint)
+                }
+
+                val filename = "banner_${System.currentTimeMillis()}.jpg"
+                val file = store.getMediaFile(filename)
+                FileOutputStream(file).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                bmp.recycle()
+
+                val cur = store.load()
+                val slide = SlideItem(id = UUID.randomUUID().toString().substring(0, 8), filename = filename, type = "image", durationSec = 10, label = message)
+                store.save(cur.copy(slides = cur.slides + slide))
+
+                castStoredFileToTv(tv, filename, false, heading)
+            } catch (e: Exception) {
+                runOnUiThread { toast("Banner error: ${e.message}") }
+            }
+        }
+    }
+
+    private fun castStoredFileToTv(tv: DlnaDevice, filename: String, isVideo: Boolean, title: String) {
+        bgExecutor.execute {
+            val myIp = getLocalWifiIpv4()
+            if (myIp == null) {
+                runOnUiThread { toast("Turn ON Hotspot or Wi-Fi so the Smart TV can fetch the ad") }
+                return@execute
+            }
+            val url = "http://$myIp:8080/media/$filename"
+            val result = dlnaCaster.castMedia(tv, url, isVideo, title)
+            runOnUiThread {
+                result.onSuccess { msg ->
+                    statusText.text = "CASTING DIRECTLY TO SMART TV (NO APK):\n$msg\nSlide: $title"
+                    toast("Displayed on ${tv.friendlyName}!")
+                }.onFailure { err ->
+                    statusText.text = "Smart TV cast failed: ${err.message}"
+                    toast("TV error: ${err.message}")
+                }
+            }
+        }
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("signboard_mdns")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+        } catch (_: Exception) {}
+    }
+
+    private fun scanLocalWifiSubnet() {
+        val localIp = getLocalWifiIpv4()
+        if (localIp == null) {
+            wifiDiag = "Not connected to Wi-Fi/Hotspot"
+            updateDiagStatus()
+            return
+        }
+        val parts = localIp.split(".")
+        if (parts.size != 4) return
+        val prefix = "${parts[0]}.${parts[1]}.${parts[2]}."
+        wifiDiag = "Scanning $prefix* (self: $localIp)"
+        updateDiagStatus()
+
+        for (i in 1..254) {
+            val candidate = "$prefix$i"
+            if (candidate == localIp) continue
+            scanPool.execute {
+                try {
+                    val sock = Socket()
+                    sock.connect(InetSocketAddress(candidate, 8080), 300)
+                    sock.close()
+
+                    val conn = URL("http://$candidate:8080/api/state").openConnection() as HttpURLConnection
+                    conn.connectTimeout = 1500
+                    conn.readTimeout = 1500
+                    if (conn.responseCode in 200..299) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        if (body.contains("\"state\"")) {
+                            runOnUiThread {
+                                val key = "wifi_$candidate:8080"
+                                discovered[key] = DiscoveredDisplay(
+                                    key = key,
+                                    label = "[Same Wi-Fi] SignBoard ($candidate)",
+                                    mode = ConnMode.WIFI,
+                                    host = candidate,
+                                    port = 8080
+                                )
+                                wifiDiag = "Found Display at $candidate"
+                                renderDevices()
+                                updateDiagStatus()
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun getLocalWifiIpv4(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            var fallback: String? = null
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (iface.name.contains("wlan") || iface.name.contains("ap")) return ip
+                        fallback = ip
+                    }
+                }
+            }
+            fallback
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun startNsdDiscovery() {
@@ -354,9 +717,7 @@ class ControllerActivity : AppCompatActivity() {
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String) {}
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    if (serviceInfo.serviceType.contains("_signboard")) {
-                        enqueueNsdResolve(serviceInfo)
-                    }
+                    if (serviceInfo.serviceType.contains("_signboard")) enqueueNsdResolve(serviceInfo)
                 }
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
                 override fun onDiscoveryStopped(serviceType: String) {}
@@ -387,20 +748,23 @@ class ControllerActivity : AppCompatActivity() {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     resolveNextNsd()
                 }
-
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                     val ip = serviceInfo.host?.hostAddress
                     val port = serviceInfo.port
                     if (!ip.isNullOrEmpty()) {
-                        val key = "wifi_$ip:$port"
-                        discovered[key] = DiscoveredDisplay(
-                            key = key,
-                            label = "[Same Wi-Fi] ${serviceInfo.serviceName} ($ip)",
-                            mode = ConnMode.WIFI,
-                            host = ip,
-                            port = port
-                        )
-                        runOnUiThread { renderDevices() }
+                        runOnUiThread {
+                            val key = "wifi_$ip:$port"
+                            discovered[key] = DiscoveredDisplay(
+                                key = key,
+                                label = "[Same Wi-Fi] ${serviceInfo.serviceName} ($ip)",
+                                mode = ConnMode.WIFI,
+                                host = ip,
+                                port = port
+                            )
+                            wifiDiag = "Found ${serviceInfo.serviceName}"
+                            renderDevices()
+                            updateDiagStatus()
+                        }
                     }
                     resolveNextNsd()
                 }
@@ -423,19 +787,31 @@ class ControllerActivity : AppCompatActivity() {
     private fun startBleScan() {
         stopBleScan()
         try {
-            val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
-            val adapter = mgr.adapter ?: return
-            if (!adapter.isEnabled) return
+            val mgr = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = mgr?.adapter
+            if (adapter == null) {
+                bleDiag = "No Bluetooth hardware"
+                updateDiagStatus()
+                return
+            }
+            if (!adapter.isEnabled) {
+                bleDiag = "Bluetooth is OFF"
+                updateDiagStatus()
+                return
+            }
             bleScanner = adapter.bluetoothLeScanner ?: return
-            val filter = ScanFilter.Builder()
-                .setServiceUuid(ParcelUuid(BleSignageServer.SERVICE_UUID))
-                .build()
-            val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .build()
-            bleScanner?.startScan(listOf(filter), settings, bleScanCallback)
+            val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            bleScanner?.startScan(emptyList(), settings, bleScanCallback)
             bleScanning = true
-        } catch (_: Exception) {}
+            bleDiag = "Scanning Bluetooth LE..."
+            updateDiagStatus()
+        } catch (_: SecurityException) {
+            bleDiag = "Missing Bluetooth permission"
+            updateDiagStatus()
+        } catch (e: Exception) {
+            bleDiag = "BLE error: ${e.message}"
+            updateDiagStatus()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -450,8 +826,15 @@ class ControllerActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     private fun connectToItem(item: DiscoveredDisplay) {
+        stopDlnaLoop()
         activeDisplayLabel = item.label
         when (item.mode) {
+            ConnMode.DLNA -> {
+                activeMode = ConnMode.DLNA
+                activeDlnaDevice = item.dlnaDevice
+                statusText.text = "CONNECTED TO SMART TV (NO APK / NO BROWSER):\n${item.dlnaDevice?.friendlyName}\nTap Send Photo, Send Video, or Display Sales Board!"
+                toast("Selected ${item.dlnaDevice?.friendlyName}!")
+            }
             ConnMode.WIFI -> connectWifiUrl("http://${item.host}:${item.port}", item.label)
             ConnMode.AIRLINK -> engine.connectToDisplay(item.endpointId)
             ConnMode.BLE -> {
@@ -486,7 +869,7 @@ class ControllerActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    statusText.text = "Wi-Fi connect failed: ${e.message}\n(Check both devices are on same Wi-Fi & Mobile Data is OFF)"
+                    statusText.text = "Wi-Fi connect failed: ${e.message}"
                 }
             }
         }
@@ -513,7 +896,7 @@ class ControllerActivity : AppCompatActivity() {
                 if (wifiPath.isEmpty()) return
                 sendWifiJson("$base$wifiPath", wifiJson, successMsg)
             }
-            ConnMode.NONE -> needConnect()
+            ConnMode.DLNA, ConnMode.NONE -> needConnect()
         }
     }
 
@@ -594,7 +977,7 @@ class ControllerActivity : AppCompatActivity() {
         deviceList.removeAllViews()
         if (discovered.isEmpty()) {
             val hint = TextView(this).apply {
-                text = "Searching... Keep SignBoard Player open on the Display device."
+                text = "Searching Smart TVs & SignBoard Displays..."
                 setTextColor(0xFF94A3B8.toInt())
                 textSize = 12f
             }
@@ -611,7 +994,7 @@ class ControllerActivity : AppCompatActivity() {
     }
 
     private fun needConnect() {
-        toast("Tap a discovered display (or enter its Wi-Fi IP) first")
+        toast("Tap a discovered Smart TV or SignBoard Display first")
     }
 
     private fun toast(msg: String) {
@@ -629,10 +1012,16 @@ class ControllerActivity : AppCompatActivity() {
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
         super.onDestroy()
+        stopDlnaLoop()
+        dlnaCaster.shutdown()
         stopNsdDiscovery()
         stopBleScan()
         bleGatt?.close()
         engine.stopAll()
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
         bgExecutor.shutdownNow()
+        scanPool.shutdownNow()
     }
 }
