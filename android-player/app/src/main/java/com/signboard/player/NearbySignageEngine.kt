@@ -25,6 +25,8 @@ class NearbySignageEngine(
     private val connectedEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val incomingFilePayloads = ConcurrentHashMap<Long, Payload>()
     private val incomingFileMeta = ConcurrentHashMap<Long, JSONObject>()
+    private val completedFilePayloads = ConcurrentHashMap.newKeySet<Long>()
+    private val endpointNames = ConcurrentHashMap<String, String>()
 
     var onStatus: ((String) -> Unit)? = null
     var onEndpointFound: ((endpointId: String, name: String) -> Unit)? = null
@@ -33,8 +35,6 @@ class NearbySignageEngine(
     var onDisconnected: ((endpointId: String) -> Unit)? = null
     var onCommandReceived: ((JSONObject) -> Unit)? = null
     var onSlideReceived: ((SlideItem) -> Unit)? = null
-
-    private val endpointNames = ConcurrentHashMap<String, String>()
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
@@ -61,23 +61,32 @@ class NearbySignageEngine(
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
-            if (update.status == PayloadTransferUpdate.Status.SUCCESS) {
-                if (incomingFilePayloads.containsKey(update.payloadId)) {
-                    tryFinalizeFile(update.payloadId)
+            when (update.status) {
+                PayloadTransferUpdate.Status.SUCCESS -> {
+                    if (incomingFilePayloads.containsKey(update.payloadId)) {
+                        completedFilePayloads.add(update.payloadId)
+                        tryFinalizeFile(update.payloadId)
+                    }
                 }
-            } else if (update.status == PayloadTransferUpdate.Status.FAILURE) {
-                incomingFilePayloads.remove(update.payloadId)
-                incomingFileMeta.remove(update.payloadId)
+                PayloadTransferUpdate.Status.FAILURE,
+                PayloadTransferUpdate.Status.CANCELED -> {
+                    incomingFilePayloads.remove(update.payloadId)
+                    incomingFileMeta.remove(update.payloadId)
+                    completedFilePayloads.remove(update.payloadId)
+                }
             }
         }
     }
 
+    @Synchronized
     private fun tryFinalizeFile(payloadId: Long) {
         val localStore = store ?: return
+        if (!completedFilePayloads.contains(payloadId)) return
         val filePayload = incomingFilePayloads[payloadId] ?: return
         val meta = incomingFileMeta[payloadId] ?: return
 
         val pfd = filePayload.asFile()?.asParcelFileDescriptor() ?: return
+        completedFilePayloads.remove(payloadId)
         incomingFilePayloads.remove(payloadId)
         incomingFileMeta.remove(payloadId)
 
@@ -102,7 +111,13 @@ class NearbySignageEngine(
                 tmpFile.copyTo(destFile, overwrite = true)
                 tmpFile.delete()
             }
-            val slide = SlideItem(id = id, filename = finalName, type = type, durationSec = durationSec, label = label)
+            val slide = SlideItem(
+                id = id,
+                filename = finalName,
+                type = type,
+                durationSec = durationSec,
+                label = label
+            )
             onSlideReceived?.invoke(slide)
         } catch (e: Exception) {
             onStatus?.invoke("AirLink save error: ${e.message}")
@@ -145,7 +160,6 @@ class NearbySignageEngine(
         }
     }
 
-    // --- DISPLAY MODE (TV / STICK) ---
     fun startAdvertising(displayName: String = "SignBoard-${Build.MODEL}") {
         val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
         client.startAdvertising(displayName, SERVICE_ID, connectionLifecycleCallback, options)
@@ -153,7 +167,6 @@ class NearbySignageEngine(
             .addOnFailureListener { onStatus?.invoke("AirLink unavailable: ${it.message}") }
     }
 
-    // --- CONTROLLER MODE (PHONE) ---
     fun startDiscovery() {
         val options = DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
