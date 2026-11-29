@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>SignBoard Mobile Studio</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #151f33; --border: #253452;
+    --primary: #38bdf8; --accent: #facc15; --danger: #ef4444;
+    --ok: #22c55e; --text: #f8fafc; --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+  body { background: var(--bg); color: var(--text); padding-bottom: 84px; }
+  header {
+    position: sticky; top: 0; z-index: 20; background: #0f172a;
+    border-bottom: 1px solid var(--border); padding: 14px 16px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  header h1 { font-size: 17px; font-weight: 800; letter-spacing: 0.3px; }
+  .pill { font-size: 11px; padding: 4px 10px; border-radius: 999px; background: #1e293b; color: var(--ok); border: 1px solid var(--border); }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 14px; }
+  .tabs {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 30;
+    background: #0f172a; border-top: 1px solid var(--border);
+    display: grid; grid-template-columns: repeat(4, 1fr);
+  }
+  .tab-btn {
+    background: none; border: none; color: var(--muted); padding: 12px 4px;
+    font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .tab-btn.active { color: var(--primary); border-top: 2px solid var(--primary); background: #132038; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px; margin-bottom: 14px;
+  }
+  .card h2 { font-size: 15px; margin-bottom: 10px; color: var(--primary); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
+  input[type="text"], input[type="number"], input[type="url"], select, textarea {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: #0b1324; color: var(--text); font-size: 14px;
+  }
+  input[type="file"] { width: 100%; color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row > * { flex: 1; min-width: 110px; }
+  button.btn {
+    width: 100%; padding: 12px; border: none; border-radius: 10px;
+    font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 10px;
+    background: var(--primary); color: #082f49;
+  }
+  button.btn.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+  button.btn.warn { background: var(--accent); color: #1f2937; }
+  button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  canvas {
+    width: 100%; background: #000; border-radius: 10px;
+    border: 1px solid var(--border); display: block; margin-top: 8px;
+  }
+  .slide-item {
+    display: flex; align-items: center; gap: 10px; padding: 10px;
+    border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; background: #0d1629;
+  }
+  .slide-thumb {
+    width: 68px; height: 48px; object-fit: cover; border-radius: 6px;
+    background: #1e293b; display: flex; align-items: center; justify-content: center;
+    font-size: 11px; color: var(--accent); flex-shrink: 0;
+  }
+  .slide-info { flex: 1; min-width: 0; }
+  .slide-info strong { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .slide-info small { color: var(--muted); font-size: 11px; }
+  .mini-btns { display: flex; gap: 4px; }
+  .mini-btns button {
+    padding: 6px 9px; border-radius: 6px; border: 1px solid var(--border);
+    background: #1e293b; color: var(--text); font-size: 12px; cursor: pointer;
+  }
+  .toast {
+    position: fixed; top: 64px; left: 50%; transform: translateX(-50%);
+    background: #16a34a; color: #fff; padding: 9px 18px; border-radius: 999px;
+    font-size: 13px; font-weight: 700; display: none; z-index: 50;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SignBoard Studio</h1>
+  <span id="connStatus" class="pill">Connected</span>
+</header>
+
+<div id="toast" class="toast"></div>
+
+<div class="wrap">
+
+  <section id="tab-slides" class="panel active">
+    <div class="card">
+      <h2>Add Photo or Video to Display</h2>
+      <label>Select Photo (JPG/PNG) or Video (MP4)</label>
+      <input type="file" id="rawFileInput" accept="image/*,video/mp4,video/webm" />
+      <div class="row">
+        <div>
+          <label>Slide Duration (Seconds, for images)</label>
+          <input type="number" id="rawDuration" value="8" min="2" max="300" />
+        </div>
+        <div>
+          <label>Internal Label</label>
+          <input type="text" id="rawLabel" placeholder="e.g. Weekend Promo Video" />
+        </div>
+      </div>
+      <button class="btn" id="uploadRawBtn" onclick="uploadRawMedia()">Push Media to Display Now</button>
+    </div>
+
+    <div class="card">
+      <h2>Active Slideshow Loop (<span id="slideCount">0</span>)</h2>
+      <div id="slideList"><p style="color:var(--muted);font-size:13px;">No slides yet. Upload a photo/video or design an ad in Ad Studio.</p></div>
+    </div>
+  </section>
+
+  <section id="tab-studio" class="panel">
+    <div class="card">
+      <h2>Quick Photo Ad Editor</h2>
+      <label>1. Pick Product Photo</label>
+      <input type="file" id="studioPhoto" accept="image/*" onchange="loadStudioPhoto(event)" />
+
+      <div class="row">
+        <div>
+          <label>Screen Format</label>
+          <select id="studioRatio" onchange="renderStudioCanvas()">
+            <option value="16:9">16:9 Landscape TV</option>
+            <option value="9:16">9:16 Vertical Standee</option>
+          </select>
+        </div>
+        <div>
+          <label>Offer Theme</label>
+          <select id="studioTheme" onchange="renderStudioCanvas()">
+            <option value="sale">Flash Sale (Red/Gold)</option>
+            <option value="arrival">New Arrivals (Dark/Cyan)</option>
+            <option value="fresh">Fresh &amp; Organic (Green/Cream)</option>
+            <option value="clean">Minimal Banner</option>
+          </select>
+        </div>
+      </div>
+
+      <label>Headline Label</label>
+      <input type="text" id="studioHeadline" value="NEW ARRIVALS!" oninput="renderStudioCanvas()" />
+
+      <div class="row">
+        <div>
+          <label>Price / Discount Badge</label>
+          <input type="text" id="studioBadge" value="FLAT 30% OFF" oninput="renderStudioCanvas()" />
+        </div>
+        <div>
+          <label>Footer / Offer Details</label>
+          <input type="text" id="studioSub" value="Limited Time Offer • Visit Counter" oninput="renderStudioCanvas()" />
+        </div>
+      </div>
+
+      <canvas id="adCanvas" width="1280" height="720"></canvas>
+
+      <div class="row">
+        <div>
+          <label>Display Seconds</label>
+          <input type="number" id="studioDuration" value="10" min="3" max="180" />
+        </div>
+      </div>
+      <button class="btn warn" id="pushStudioBtn" onclick="pushStudioAd()">Save &amp; Display Ad on Board</button>
+    </div>
+  </section>
+
+  <section id="tab-live" class="panel">
+    <div class="card">
+      <h2>Scrolling Sales Board Ticker</h2>
+      <label>Message Shown Continuously at Bottom of Screen</label>
+      <input type="text" id="tickerText" placeholder="e.g. MEGA SALE TODAY! BUY 2 GET 1 FREE ON ALL ITEMS" />
+      <div class="row">
+        <div>
+          <label>Bar Color</label>
+          <select id="tickerBg">
+            <option value="#B91C1C">Sale Red</option>
+            <option value="#111827">Midnight Dark</option>
+            <option value="#15803D">Offer Green</option>
+            <option value="#1D4ED8">Royal Blue</option>
+          </select>
+        </div>
+        <div>
+          <label>Ticker Status</label>
+          <select id="tickerEnabled">
+            <option value="true">ON (Show on Screen)</option>
+            <option value="false">OFF (Hide Ticker)</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn" onclick="updateTicker()">Update Live Ticker (Wi-Fi)</button>
+      <button class="btn secondary" onclick="sendBleTicker()">Send Ticker via Bluetooth (Zero Wi-Fi)</button>
+    </div>
+
+    <div class="card">
+      <h2>Instant Flash Announcement</h2>
+      <label>Pop-up Message (Overlays Video/Slides Immediately)</label>
+      <input type="text" id="alertText" placeholder="e.g. FRESH BATCH JUST ARRIVED AT COUNTER 1!" />
+      <label>Show For (Seconds)</label>
+      <input type="number" id="alertSec" value="15" min="5" max="120" />
+      <button class="btn warn" onclick="sendFlashAlert()">Broadcast Flash Alert Now</button>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="panel">
+    <div class="card">
+      <h2>Display Connection &amp; Bluetooth (BLE)</h2>
+      <label>Display Device Base URL (leave blank if opened from Display QR)</label>
+      <input type="url" id="baseUrlInput" placeholder="http://192.168.x.x:8080" />
+      <button class="btn secondary" onclick="saveBaseUrl()">Connect to Display URL</button>
+      <button class="btn" onclick="connectBle()">Pair Nearby Display via Bluetooth LE</button>
+      <div class="row">
+        <button class="btn secondary" onclick="toggleBleHotspot(true)">BLE: Wake Hotspot ON</button>
+        <button class="btn secondary" onclick="toggleBleHotspot(false)">BLE: Hotspot OFF</button>
+      </div>
+      <p id="bleStatus" style="margin-top:8px;font-size:12px;color:var(--muted);">BLE not paired yet. (Works in Chrome on Android for instant zero-Wi-Fi updates)</p>
+    </div>
+
+    <div class="card">
+      <h2>Screen Orientation (TV vs Vertical Standee)</h2>
+      <div class="row">
+        <button class="btn secondary" onclick="setRotation(0)">0° Normal</button>
+        <button class="btn secondary" onclick="setRotation(90)">90° Vertical</button>
+        <button class="btn secondary" onclick="setRotation(180)">180° Flipped</button>
+        <button class="btn secondary" onclick="setRotation(270)">270° Vertical</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Optional Remote Cloud Sync</h2>
+      <label>Cloud Server URL (for updating this screen from another city)</label>
+      <input type="url" id="cloudUrlInput" placeholder="https://your-signboard-server.onrender.com" />
+      <button class="btn secondary" onclick="saveCloudUrl()">Save Cloud Sync URL</button>
+    </div>
+  </section>
+
+</div>
+
+<nav class="tabs">
+  <button class="tab-btn active" onclick="openTab('slides', this)">Slides</button>
+  <button class="tab-btn" onclick="openTab('studio', this)">Ad Studio</button>
+  <button class="tab-btn" onclick="openTab('live', this)">Live Board</button>
+  <button class="tab-btn" onclick="openTab('settings', this)">Device</button>
+</nav>
+
+<script>
+  const BLE_SERVICE = '0000a1b0-0000-1000-8000-00805f9b34fb';
+  const BLE_CMD_CHAR = '0000a1b1-0000-1000-8000-00805f9b34fb';
+  const BLE_INFO_CHAR = '0000a1b2-0000-1000-8000-00805f9b34fb';
+
+  let baseUrl = localStorage.getItem('signboard_base') || '';
+  let currentState = { slides: [], ticker: {}, rotation: 0, cloudUrl: '' };
+  let studioImg = null;
+  let bleCmdCharacteristic = null;
+
+  function api(path) {
+    return (baseUrl ? baseUrl.replace(/\/$/, '') : '') + path;
+  }
+
+  function toast(msg, isErr = false) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.background = isErr ? '#dc2626' : '#16a34a';
+    t.style.display = 'block';
+    setTimeout(() => { t.style.display = 'none'; }, 3000);
+  }
+
+  function openTab(name, btn) {
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.getElementById('tab-' + name).classList.add('active');
+    btn.classList.add('active');
+    if (name === 'studio') renderStudioCanvas();
+  }
+
+  async function loadState() {
+    try {
+      const res = await fetch(api('/api/state'));
+      const data = await res.json();
+      currentState = data.state || currentState;
+      document.getElementById('connStatus').textContent = 'Online • ' + (data.meta?.ip || 'Local');
+      document.getElementById('connStatus').style.color = '#22c55e';
+      renderSlides();
+      if (currentState.ticker) {
+        document.getElementById('tickerText').value = currentState.ticker.text || '';
+        document.getElementById('tickerEnabled').value = String(!!currentState.ticker.enabled);
+      }
+      document.getElementById('cloudUrlInput').value = currentState.cloudUrl || '';
+    } catch (e) {
+      document.getElementById('connStatus').textContent = 'Offline / BLE Only';
+      document.getElementById('connStatus').style.color = '#facc15';
+    }
+  }
+
+  function renderSlides() {
+    const list = document.getElementById('slideList');
+    const slides = currentState.slides || [];
+    document.getElementById('slideCount').textContent = slides.length;
+    if (!slides.length) {
+      list.innerHTML = '<p style="color:var(--muted);font-size:13px;">No slides yet. Upload a photo/video or design an ad in Ad Studio.</p>';
+      return;
+    }
+    list.innerHTML = slides.map((s, idx) => `
+      <div class="slide-item">
+        ${s.type === 'video'
+          ? '<div class="slide-thumb">VIDEO</div>'
+          : `<img class="slide-thumb" src="${api('/media/' + s.filename)}" alt="slide" />`}
+        <div class="slide-info">
+          <strong>${escapeHtml(s.label || s.filename)}</strong>
+          <small>${s.type.toUpperCase()} • ${s.type === 'video' ? 'Plays full length' : s.durationSec + 's per slide'}</small>
+        </div>
+        <div class="mini-btns">
+          <button onclick="moveSlide(${idx}, -1)">↑</button>
+          <button onclick="moveSlide(${idx}, 1)">↓</button>
+          <button style="background:#7f1d1d" onclick="deleteSlide('${s.id}')">✕</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  async function uploadRawMedia() {
+    const input = document.getElementById('rawFileInput');
+    if (!input.files.length) return toast('Please choose a photo or video first', true);
+    const file = input.files[0];
+    const isVideo = file.type.startsWith('video/');
+    const duration = document.getElementById('rawDuration').value || '8';
+    const label = document.getElementById('rawLabel').value.trim() || file.name;
+
+    const btn = document.getElementById('uploadRawBtn');
+    btn.disabled = true; btn.textContent = 'Uploading to Display...';
+    try {
+      const res = await fetch(api('/api/upload'), {
+        method: 'POST',
+        headers: {
+          'X-Filename': file.name,
+          'X-Type': isVideo ? 'video' : 'image',
+          'X-Duration': duration,
+          'X-Label': label
+        },
+        body: file
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || 'Upload failed');
+      currentState = data.state;
+      renderSlides();
+      input.value = '';
+      document.getElementById('rawLabel').value = '';
+      toast('Added to Display! Playing offline 24/7.');
+    } catch (e) {
+      toast('Upload error: ' + e.message, true);
+    } finally {
+      btn.disabled = false; btn.textContent = 'Push Media to Display Now';
+    }
+  }
+
+  async function moveSlide(index, delta) {
+    const slides = [...currentState.slides];
+    const target = index + delta;
+    if (target < 0 || target >= slides.length) return;
+    [slides[index], slides[target]] = [slides[target], slides[index]];
+    const res = await fetch(api('/api/reorder'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slides })
+    });
+    const data = await res.json();
+    currentState = data.state;
+    renderSlides();
+    toast('Slideshow order saved');
+  }
+
+  async function deleteSlide(id) {
+    const res = await fetch(api('/api/slide?id=' + encodeURIComponent(id)), { method: 'DELETE' });
+    const data = await res.json();
+    currentState = data.state;
+    renderSlides();
+    toast('Slide removed');
+  }
+
+  function loadStudioPhoto(ev) {
+    const file = ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = e => {
+      const img = new Image();
+      img.onload = () => { studioImg = img; renderStudioCanvas(); };
+      img.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function renderStudioCanvas() {
+    const canvas = document.getElementById('adCanvas');
+    const ratio = document.getElementById('studioRatio').value;
+    canvas.width = ratio === '9:16' ? 720 : 1280;
+    canvas.height = ratio === '9:16' ? 1280 : 720;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+
+    const theme = document.getElementById('studioTheme').value;
+    const themes = {
+      sale: { bg: '#7f1d1d', bar: 'rgba(185,28,28,0.92)', badge: '#facc15', badgeTxt: '#111827', txt: '#ffffff' },
+      arrival: { bg: '#0f172a', bar: 'rgba(15,23,42,0.92)', badge: '#38bdf8', badgeTxt: '#082f49', txt: '#ffffff' },
+      fresh: { bg: '#14532d', bar: 'rgba(20,83,45,0.92)', badge: '#fef08a', badgeTxt: '#14532d', txt: '#ffffff' },
+      clean: { bg: '#18181b', bar: 'rgba(0,0,0,0.78)', badge: '#ffffff', badgeTxt: '#111827', txt: '#ffffff' }
+    }[theme];
+
+    ctx.fillStyle = themes.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    if (studioImg) {
+      const scale = Math.max(W / studioImg.width, H / studioImg.height);
+      const dw = studioImg.width * scale, dh = studioImg.height * scale;
+      ctx.drawImage(studioImg, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    }
+
+    const headline = document.getElementById('studioHeadline').value.trim();
+    const badge = document.getElementById('studioBadge').value.trim();
+    const sub = document.getElementById('studioSub').value.trim();
+
+    const barH = Math.round(H * 0.24);
+    ctx.fillStyle = themes.bar;
+    ctx.fillRect(0, H - barH, W, barH);
+
+    if (badge) {
+      ctx.font = `900 ${Math.round(W * 0.036)}px system-ui`;
+      const bw = ctx.measureText(badge).width + 64;
+      const bh = Math.round(W * 0.07);
+      const bx = W - bw - 36, by = 36;
+      ctx.fillStyle = themes.badge;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = themes.badgeTxt;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badge, bx + bw / 2, by + bh / 2);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = themes.txt;
+    ctx.font = `900 ${Math.round(W * 0.052)}px system-ui`;
+    ctx.fillText(headline, 44, H - barH + 26, W - 88);
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = `600 ${Math.round(W * 0.028)}px system-ui`;
+    ctx.fillText(sub, 44, H - barH + Math.round(W * 0.095), W - 88);
+  }
+
+  function pushStudioAd() {
+    const canvas = document.getElementById('adCanvas');
+    const btn = document.getElementById('pushStudioBtn');
+    btn.disabled = true; btn.textContent = 'Rendering & Sending...';
+    canvas.toBlob(async blob => {
+      try {
+        const duration = document.getElementById('studioDuration').value || '10';
+        const label = document.getElementById('studioHeadline').value.trim() || 'Studio Ad';
+        const res = await fetch(api('/api/upload'), {
+          method: 'POST',
+          headers: {
+            'X-Filename': 'studio_ad.jpg',
+            'X-Type': 'image',
+            'X-Duration': duration,
+            'X-Label': label
+          },
+          body: blob
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Failed');
+        currentState = data.state;
+        renderSlides();
+        toast('Custom Ad Published to Display!');
+      } catch (e) {
+        toast('Publish error: ' + e.message, true);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Save & Display Ad on Board';
+      }
+    }, 'image/jpeg', 0.92);
+  }
+
+  async function updateTicker() {
+    const payload = {
+      enabled: document.getElementById('tickerEnabled').value === 'true',
+      text: document.getElementById('tickerText').value.trim(),
+      bgColor: document.getElementById('tickerBg').value,
+      textColor: '#FFFFFF'
+    };
+    const res = await fetch(api('/api/ticker'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.ok) toast('Live ticker updated!');
+  }
+
+  async function sendFlashAlert() {
+    const text = document.getElementById('alertText').value.trim();
+    if (!text) return toast('Enter an announcement first', true);
+    const seconds = Number(document.getElementById('alertSec').value || 15);
+    await fetch(api('/api/alert'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, seconds })
+    });
+    toast('Flash Alert Sent!');
+  }
+
+  async function setRotation(deg) {
+    await fetch(api('/api/rotate'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotation: deg })
+    });
+    toast('Screen rotated to ' + deg + '°');
+  }
+
+  async function saveCloudUrl() {
+    const cloudUrl = document.getElementById('cloudUrlInput').value.trim();
+    await fetch(api('/api/cloud'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cloudUrl })
+    });
+    toast('Cloud sync URL saved on display');
+  }
+
+  function saveBaseUrl() {
+    baseUrl = document.getElementById('baseUrlInput').value.trim();
+    localStorage.setItem('signboard_base', baseUrl);
+    loadState();
+  }
+
+  async function connectBle() {
+    if (!navigator.bluetooth) {
+      return toast('Use Chrome on Android for Web Bluetooth', true);
+    }
+    try {
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [BLE_SERVICE] }]
+      });
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(BLE_SERVICE);
+      bleCmdCharacteristic = await service.getCharacteristic(BLE_CMD_CHAR);
+
+      const infoChar = await service.getCharacteristic(BLE_INFO_CHAR);
+      const val = await infoChar.readValue();
+      const meta = JSON.parse(new TextDecoder().decode(val));
+      document.getElementById('bleStatus').textContent =
+        `BLE Paired: ${device.name || 'SignBoard'} | Local URL: ${meta.url}`;
+      toast('Bluetooth Paired! Instant commands ready.');
+    } catch (e) {
+      toast('BLE pair cancelled or failed', true);
+    }
+  }
+
+  async function sendBleTicker() {
+    if (!bleCmdCharacteristic) return toast('Pair Bluetooth first in Device tab', true);
+    const payload = JSON.stringify({
+      cmd: 'ticker',
+      enabled: document.getElementById('tickerEnabled').value === 'true',
+      text: document.getElementById('tickerText').value.trim(),
+      bg: document.getElementById('tickerBg').value
+    });
+    await bleCmdCharacteristic.writeValue(new TextEncoder().encode(payload));
+    toast('Sent instantly over Bluetooth!');
+  }
+
+  async function toggleBleHotspot(enabled) {
+    if (!bleCmdCharacteristic) return toast('Pair Bluetooth first in Device tab', true);
+    const payload = JSON.stringify({ cmd: 'hotspot', enabled });
+    await bleCmdCharacteristic.writeValue(new TextEncoder().encode(payload));
+    toast(enabled ? 'Hotspot wake command sent via BLE!' : 'Hotspot stop command sent!');
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  document.getElementById('baseUrlInput').value = baseUrl;
+  loadState();
+  renderStudioCanvas();
+</script>
+</body>
+</html>
