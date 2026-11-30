@@ -90,13 +90,21 @@ class LocalSignageServer(
 
         val mime = guessMime(file.name)
         val fileLen = file.length()
-        val transferMode = if (mime.startsWith("image/")) "Interactive" else "Streaming"
+        val isImage = mime.startsWith("image/")
+        val transferMode = if (isImage) "Interactive" else "Streaming"
+        val dlnaFeatures = if (isImage) {
+            "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00f00000000000000000000000000000"
+        } else {
+            "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        }
 
         if (session.method == Method.HEAD) {
             return newFixedLengthResponse(Response.Status.OK, mime, "").apply {
                 addHeader("Content-Length", fileLen.toString())
                 addHeader("Accept-Ranges", "bytes")
                 addHeader("transferMode.dlna.org", transferMode)
+                addHeader("contentFeatures.dlna.org", dlnaFeatures)
+                addHeader("Connection", "close")
             }
         }
 
@@ -113,6 +121,8 @@ class LocalSignageServer(
                     addHeader("Accept-Ranges", "bytes")
                     addHeader("Content-Range", "bytes $start-$end/$fileLen")
                     addHeader("transferMode.dlna.org", transferMode)
+                    addHeader("contentFeatures.dlna.org", dlnaFeatures)
+                    addHeader("Connection", "close")
                 }
             }
         }
@@ -120,6 +130,8 @@ class LocalSignageServer(
         return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), fileLen).apply {
             addHeader("Accept-Ranges", "bytes")
             addHeader("transferMode.dlna.org", transferMode)
+            addHeader("contentFeatures.dlna.org", dlnaFeatures)
+            addHeader("Connection", "close")
         }
     }
 
