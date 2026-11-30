@@ -10,6 +10,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -66,6 +67,8 @@ class ControllerActivity : AppCompatActivity() {
     private lateinit var inputMsg: EditText
     private lateinit var inputManualIp: EditText
     private lateinit var btnLoopDlna: Button
+
+    private var fallbackServer: LocalSignageServer? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
@@ -128,7 +131,7 @@ class ControllerActivity : AppCompatActivity() {
         when (activeMode) {
             ConnMode.DLNA -> {
                 val tv = activeDlnaDevice ?: return@registerForActivityResult
-                toast("Casting $name directly to ${tv.friendlyName}...")
+                toast("Optimizing & casting $name to ${tv.friendlyName}...")
                 saveUriAndCastToDlna(tv, uri, name, pickingVideo)
             }
             ConnMode.AIRLINK -> {
@@ -327,7 +330,7 @@ class ControllerActivity : AppCompatActivity() {
             } else {
                 val slides = store.load().slides
                 if (slides.isEmpty()) {
-                    toast("Send at least 1 photo/video (or create one in Ad Studio at 127.0.0.1:8080) first")
+                    toast("Send at least 1 photo/video first")
                     return@setOnClickListener
                 }
                 dlnaLoopActive = true
@@ -507,19 +510,85 @@ class ControllerActivity : AppCompatActivity() {
         )
     }
 
+    // Guarantees port 8080 is live even if Android destroyed MainActivity while picking a photo
+    private fun ensureLocalServerRunning() {
+        val alive = try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", 8080), 400)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (!alive && fallbackServer == null) {
+            try {
+                fallbackServer = LocalSignageServer(
+                    context = applicationContext,
+                    store = store,
+                    getConnectionMeta = { mapOf("ip" to (getLocalWifiIpv4() ?: "127.0.0.1")) },
+                    onStateUpdated = {},
+                    onFlashAlert = { _, _ -> }
+                ).apply { start() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    // Converts oversized camera photos / HEIC / WebP into crisp 1920px baseline JPEGs for LG webOS
+    private fun savePhotoAsTvFriendlyJpeg(uri: Uri, dest: File): Boolean {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+
+            var sample = 1
+            while ((bounds.outWidth / sample) > 3840 || (bounds.outHeight / sample) > 2160) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val rawBmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: return false
+
+            val maxSide = 1920
+            val finalBmp = if (rawBmp.width > maxSide || rawBmp.height > maxSide) {
+                val ratio = minOf(maxSide.toFloat() / rawBmp.width, maxSide.toFloat() / rawBmp.height)
+                val w = (rawBmp.width * ratio).toInt().coerceAtLeast(1)
+                val h = (rawBmp.height * ratio).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(rawBmp, w, h, true)
+                if (scaled != rawBmp) rawBmp.recycle()
+                scaled
+            } else {
+                rawBmp
+            }
+
+            FileOutputStream(dest).use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            finalBmp.recycle()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun saveUriAndCastToDlna(tv: DlnaDevice, uri: Uri, rawName: String, isVideo: Boolean) {
         bgExecutor.execute {
             try {
-                val ext = rawName.substringAfterLast('.', if (isVideo) "mp4" else "jpg")
-                    .replace(Regex("[^a-zA-Z0-9]"), "")
-                    .ifEmpty { if (isVideo) "mp4" else "jpg" }
                 val id = UUID.randomUUID().toString().substring(0, 8)
+                val ext = if (isVideo) {
+                    rawName.substringAfterLast('.', "mp4").replace(Regex("[^a-zA-Z0-9]"), "").ifEmpty { "mp4" }
+                } else {
+                    "jpg"
+                }
                 val finalName = "tv_${System.currentTimeMillis()}_$id.$ext"
                 val dest = store.getMediaFile(finalName)
 
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output) }
-                } ?: throw IllegalStateException("Could not open selected file")
+                val saved = if (!isVideo) savePhotoAsTvFriendlyJpeg(uri, dest) else false
+                if (!saved) {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(dest).use { output -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("Could not open selected file")
+                }
 
                 val cur = store.load()
                 val slide = SlideItem(id = id, filename = finalName, type = if (isVideo) "video" else "image", durationSec = 8, label = rawName)
@@ -567,7 +636,6 @@ class ControllerActivity : AppCompatActivity() {
                     textAlign = Paint.Align.CENTER
                 }
 
-                // Wrap long offer text across up to 4 lines
                 val words = message.split(" ")
                 val lines = mutableListOf<String>()
                 var current = ""
@@ -607,19 +675,23 @@ class ControllerActivity : AppCompatActivity() {
 
     private fun castStoredFileToTv(tv: DlnaDevice, filename: String, isVideo: Boolean, title: String) {
         bgExecutor.execute {
-            val myIp = getLocalWifiIpv4()
+            ensureLocalServerRunning()
+            val myIp = getMatchingLocalIpv4(tv.host) ?: getLocalWifiIpv4()
             if (myIp == null) {
-                runOnUiThread { toast("Turn ON Hotspot or Wi-Fi so the Smart TV can fetch the ad") }
+                runOnUiThread { toast("Turn ON Wi-Fi or Hotspot so the Smart TV can fetch the ad") }
                 return@execute
             }
             val url = "http://$myIp:8080/media/$filename"
+            runOnUiThread {
+                statusText.text = "Sending to ${tv.friendlyName} (wait up to 15s)...\nMedia URL: $url"
+            }
             val result = dlnaCaster.castMedia(tv, url, isVideo, title)
             runOnUiThread {
                 result.onSuccess { msg ->
                     statusText.text = "CASTING DIRECTLY TO SMART TV (NO APK):\n$msg\nSlide: $title"
                     toast("Displayed on ${tv.friendlyName}!")
                 }.onFailure { err ->
-                    statusText.text = "Smart TV cast failed: ${err.message}"
+                    statusText.text = "Smart TV cast failed: ${err.message}\nMedia URL tried: $url\nCheck LG Connect Apps ON & Mobile Data OFF."
                     toast("TV error: ${err.message}")
                 }
             }
@@ -684,6 +756,31 @@ class ControllerActivity : AppCompatActivity() {
                     conn.disconnect()
                 } catch (_: Exception) {}
             }
+        }
+    }
+
+    // Matches Phone 1's IPv4 to the exact same subnet as the TV (prevents cellular/VPN IP mismatch)
+    private fun getMatchingLocalIpv4(targetHost: String): String? {
+        val targetParts = targetHost.split(".")
+        if (targetParts.size != 4) return null
+        val prefix = "${targetParts[0]}.${targetParts[1]}.${targetParts[2]}."
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith(prefix)) return ip
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -1014,6 +1111,7 @@ class ControllerActivity : AppCompatActivity() {
         super.onDestroy()
         stopDlnaLoop()
         dlnaCaster.shutdown()
+        fallbackServer?.stop()
         stopNsdDiscovery()
         stopBleScan()
         bleGatt?.close()
