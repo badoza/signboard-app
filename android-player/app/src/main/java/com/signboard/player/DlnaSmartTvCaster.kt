@@ -73,7 +73,7 @@ class DlnaSmartTvCaster {
                     }
                 }
                 if (foundCount == 0) {
-                    onStatus("Smart TV scan done (connect TV to this phone's Hotspot or same Wi-Fi)")
+                    onStatus("Smart TV scan done (enable LG Connect Apps & use same Wi-Fi)")
                 }
             } catch (e: Exception) {
                 onStatus("Smart TV scan error: ${e.message}")
@@ -88,36 +88,30 @@ class DlnaSmartTvCaster {
         title: String
     ): Result<String> {
         return try {
-            // Stop previous item cleanly (ignore error if TV is already idle)
-            runCatching {
-                sendSoap(
-                    device.controlUrl,
-                    "Stop",
-                    """<u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop>"""
-                )
-            }
-
             val mime = guessMime(mediaUrl, isVideo)
             val upnpClass = if (isVideo) "object.item.videoItem.movie" else "object.item.imageItem.photo"
             val protocolInfo = if (isVideo) {
                 "http-get:*:$mime:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
             } else {
-                "http-get:*:$mime:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00f00000000000000000000000000000"
+                "http-get:*:$mime:DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00f00000000000000000000000000000"
             }
 
             val didl = """<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>${escapeXml(title)}</dc:title><upnp:class>$upnpClass</upnp:class><res protocolInfo="$protocolInfo">${escapeXml(mediaUrl)}</res></item></DIDL-Lite>"""
 
             val setUriBody = """<u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>${escapeXml(mediaUrl)}</CurrentURI><CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData></u:SetAVTransportURI>"""
 
-            val setCode = sendSoap(device.controlUrl, "SetAVTransportURI", setUriBody)
+            val (setCode, setErr) = sendSoap(device.controlUrl, "SetAVTransportURI", setUriBody)
             if (setCode !in 200..299) {
-                return Result.failure(IllegalStateException("TV rejected media (HTTP $setCode)"))
+                return Result.failure(IllegalStateException("SetAVTransportURI HTTP $setCode $setErr"))
             }
 
+            // Give LG webOS a brief moment to prepare the renderer before Play
+            runCatching { Thread.sleep(350L) }
+
             val playBody = """<u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play>"""
-            val playCode = sendSoap(device.controlUrl, "Play", playBody)
-            if (playCode !in 200..299) {
-                return Result.failure(IllegalStateException("TV Play command returned HTTP $playCode"))
+            val (playCode, playErr) = sendSoap(device.controlUrl, "Play", playBody)
+            if (playCode !in 200..299 && isVideo) {
+                return Result.failure(IllegalStateException("Play HTTP $playCode $playErr"))
             }
 
             Result.success("Playing on ${device.friendlyName}")
@@ -126,28 +120,38 @@ class DlnaSmartTvCaster {
         }
     }
 
-    private fun sendSoap(controlUrl: String, action: String, innerXml: String): Int {
+    private fun sendSoap(controlUrl: String, action: String, innerXml: String): Pair<Int, String> {
         val envelope = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>$innerXml</s:Body></s:Envelope>"""
         val bytes = envelope.toByteArray(Charsets.UTF_8)
         val conn = URL(controlUrl).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
         conn.doOutput = true
-        conn.connectTimeout = 5000
-        conn.readTimeout = 5000
+        // LG webOS cold-starts its Photo & Video app and fetches the image before replying
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 25_000
         conn.setFixedLengthStreamingMode(bytes.size)
+        conn.setRequestProperty("Connection", "close")
         conn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
         conn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#$action\"")
         conn.outputStream.use { it.write(bytes) }
         val code = conn.responseCode
+        val errText = if (code !in 200..299) {
+            runCatching {
+                conn.errorStream?.bufferedReader()?.use { it.readText() }?.take(120) ?: ""
+            }.getOrDefault("")
+        } else {
+            ""
+        }
         conn.disconnect()
-        return code
+        return Pair(code, errText)
     }
 
     private fun fetchDeviceDescription(locationUrl: String): DlnaDevice? {
         return try {
             val conn = URL(locationUrl).openConnection() as HttpURLConnection
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
+            conn.connectTimeout = 4000
+            conn.readTimeout = 4000
+            conn.setRequestProperty("Connection", "close")
             if (conn.responseCode !in 200..299) {
                 conn.disconnect()
                 return null
